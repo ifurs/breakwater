@@ -7,13 +7,11 @@ import com.astraedus.nudge.R
 import android.accessibilityservice.AccessibilityService
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.database.ContentObserver
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
-import android.view.accessibility.AccessibilityWindowInfo
 import com.astraedus.nudge.BuildConfig
 import com.astraedus.nudge.data.db.entity.UsageEvent
 import com.astraedus.nudge.data.preferences.NudgePreferences
@@ -21,6 +19,7 @@ import com.astraedus.nudge.data.repository.BlockRuleRepository
 import com.astraedus.nudge.data.repository.FirstUnlockStateCache
 import com.astraedus.nudge.data.repository.InstalledAppsRepository
 import com.astraedus.nudge.data.repository.RuleSnapshotSource
+import com.astraedus.nudge.data.repository.SurfaceTimeRecorder
 import com.astraedus.nudge.data.repository.UsageRepository
 import com.astraedus.nudge.domain.WebDomainMatcher
 import com.astraedus.nudge.domain.engine.BrowserRouting
@@ -39,6 +38,7 @@ import com.astraedus.nudge.domain.block.CooldownGate
 import com.astraedus.nudge.domain.events.A11yEventType
 import com.astraedus.nudge.domain.events.AccessibilityEventRecord
 import com.astraedus.nudge.domain.events.EventClassifier
+import com.astraedus.nudge.domain.events.ForegroundGeneration
 import com.astraedus.nudge.domain.events.ForegroundSignal
 import com.astraedus.nudge.domain.interaction.SyntheticClickWindow
 import com.astraedus.nudge.domain.lock.StrictModeEscapeGuard
@@ -49,35 +49,20 @@ import com.astraedus.nudge.domain.model.BlockDecision
 import com.astraedus.nudge.domain.model.BlockMode
 import com.astraedus.nudge.domain.pip.PipEscapeLedger
 import com.astraedus.nudge.domain.surfaces.FollowingSteer
-import com.astraedus.nudge.domain.surfaces.HostSurface
-import com.astraedus.nudge.domain.surfaces.PlatformSurfaces
-import com.astraedus.nudge.domain.surfaces.PlatformSurfacesRegistry
-import com.astraedus.nudge.domain.surfaces.SteerAction
-import com.astraedus.nudge.domain.surfaces.SteerRecipe
-import com.astraedus.nudge.domain.surfaces.TabCoverDecider
-import com.astraedus.nudge.domain.surfaces.TabCoverEffect
-import com.astraedus.nudge.domain.surfaces.TabCoverPlacement
 import com.astraedus.nudge.domain.web.WebDomainGate
 import com.astraedus.nudge.domain.web.WebSessionKey
 import com.astraedus.nudge.domain.usecase.EvaluateBlockUseCase
-import com.astraedus.nudge.domain.nuke.NukeEmergencyCode
 import com.astraedus.nudge.domain.nudge.PhoneNudge
-import com.astraedus.nudge.domain.nudge.PhoneNudgePolicy
 import com.astraedus.nudge.domain.nuke.NukePolicy
-import com.astraedus.nudge.ui.lock.StrictModeGuardActivity
 import com.astraedus.nudge.ui.overlay.BlockOverlayActivity
-import com.astraedus.nudge.ui.overlay.PhoneNudgeActivity
 import com.astraedus.nudge.ui.overlay.PipEscapeActivity
-import com.astraedus.nudge.domain.windows.FloatingCoverEffect
 import com.astraedus.nudge.domain.windows.FloatingVerdict
-import com.astraedus.nudge.domain.windows.FloatingWindowCover
-import com.astraedus.nudge.domain.windows.FloatingWindowSettle
-import com.astraedus.nudge.domain.windows.WindowBounds
-import com.astraedus.nudge.domain.windows.WindowKind
-import com.astraedus.nudge.domain.windows.WindowSnapshot
 import com.astraedus.nudge.util.CrashSafeScope
-import com.astraedus.nudge.util.InputMethods
 import com.astraedus.nudge.domain.logging.NudgeLog
+import com.astraedus.nudge.domain.model.BlockRuleData
+import com.astraedus.nudge.domain.usage.DailyBudget
+import com.astraedus.nudge.domain.usage.LimitScope
+import com.astraedus.nudge.domain.usage.SurfaceKey
 import com.astraedus.nudge.util.NudgeLogger
 import dagger.hilt.EntryPoint
 import dagger.hilt.InstallIn
@@ -124,6 +109,7 @@ class NudgeAccessibilityService : AccessibilityService() {
         fun packageFacts(): PackageFacts
         fun firstUnlockStateCache(): FirstUnlockStateCache
         fun nukeTimerCheckpoint(): NukeTimerCheckpoint
+        fun surfaceTimeRecorder(): SurfaceTimeRecorder
     }
 
     /**
@@ -200,10 +186,10 @@ class NudgeAccessibilityService : AccessibilityService() {
         EventClassifier(
             ownPackageName = applicationContext.packageName,
             systemPackages = SYSTEM_PACKAGES,
-            imePackages = { inputMethodPackagesCached },
+            imePackages = { devicePackages.inputMethodPackages },
             frameworkPackage = FRAMEWORK_PACKAGE,
             awarenessOverlayClassNames = AwarenessOverlayWindow.CLASS_NAMES,
-            windows = { windowSnapshot }
+            windows = { floatingWindows.snapshot }
         )
     }
 
@@ -213,40 +199,13 @@ class NudgeAccessibilityService : AccessibilityService() {
     /** Per-package throttle for the issue #7 content-change app-switch check. */
     private val lastSwitchCheckTime = mutableMapOf<String, Long>()
 
-    /**
-     * The [WebSessionKey] of the blocked domain currently in the foreground, or null when the user
-     * is not on one. This is the web equivalent of "which app is in front" and is what the web
-     * foreground-time clock, the auto-kick and its cooldown are keyed by.
-     */
-    @Volatile
-    private var activeWebSessionKey: String? = null
-
-    /**
-     * The web foreground-time clock. Deliberately a SECOND job rather than a reuse of
-     * [foregroundTimeJob]: browsers are not in the counter cache, so every browser window event runs
-     * `clearOverlays` -> `stopForegroundTimeTicker()` and the shared job would be torn down and
-     * restarted (re-reading usage) on each one. Keeping them separate also means nothing on the
-     * app-level hot path changes shape.
-     */
-    private lateinit var webClock: ForegroundClock
-
-    /** Resolves a `web:` key to the browser's clock. See [WebSessionUsageProvider]. */
-    private lateinit var webSessionUsageProvider: WebSessionUsageProvider
-
-    /** The time-based auto-kick, reading the web clock. Same class, same evaluator, same executor. */
-    private lateinit var autoKickWebTimeHandler: AutoKickTimeHandler
+    /** The website in front, its foreground-time clock and its time-based auto-kick. */
+    private lateinit var webSessions: WebSessions
 
     @Volatile
     private var grayscaleActiveForPackage: String? = null
 
     private val counterCache = CounterCacheRefresher()
-
-    /**
-     * Show / move / hide / leave-alone for the Reels tab cover. Pure; holds no state of its own
-     * beyond what it is handed, so the "is a cover up, and where" question has exactly one owner
-     * ([TabCoverOverlayManager]).
-     */
-    private val tabCoverDecider = TabCoverDecider()
 
     /**
      * "Have we already steered this arrival at the home feed, and is a menu tap outstanding."
@@ -265,6 +224,26 @@ class NudgeAccessibilityService : AccessibilityService() {
      * straight after a steer. A counter that includes the blocker's own actions is measuring itself.
      */
     private val syntheticClicks = SyntheticClickWindow()
+
+    /**
+     * The Reels tab cover and the Following steer: what Nudge does INSIDE a host app. Shares
+     * [followingSteer] and [syntheticClicks] with this service, which resets them when the visit
+     * ends and reads them on the counting path. See [HostSurfaceActuator].
+     */
+    private val hostSurfaces: HostSurfaceActuator by lazy {
+        HostSurfaceActuator(
+            service = this,
+            log = log,
+            scope = serviceScope,
+            steerExecutor = entryPoint.followingSteerExecutor(),
+            tabCover = entryPoint.tabCoverOverlayManager(),
+            evaluateBlock = entryPoint.evaluateBlockUseCase(),
+            preferences = entryPoint.nudgePreferences(),
+            followingSteer = followingSteer,
+            syntheticClicks = syntheticClicks,
+            ownAppLabel = { ownAppLabel }
+        )
+    }
 
     private lateinit var interactionHandler: InteractionHandler
     private lateinit var timeRemainingHandler: TimeRemainingHandler
@@ -288,9 +267,6 @@ class NudgeAccessibilityService : AccessibilityService() {
          * measured in minutes, and cheaper than a tighter poll on the 3GB Pixel 3.
          */
         private const val FOREGROUND_TICK_MS = 30_000L
-
-        /** Upper bound on nodes scanned when harvesting Settings window text (bounded traversal). */
-        private const val MAX_NODES_SCANNED = 800
 
         /**
          * Minimum gap between active-window reads for the issue #7 content-change switch check.
@@ -317,7 +293,8 @@ class NudgeAccessibilityService : AccessibilityService() {
 
         /**
          * Static soft-keyboard packages. A floor only: the classifier also treats the default
-         * keyboard ([currentImePackage]) and every ENABLED input method ([inputMethodPackagesCached])
+         * keyboard ([DevicePackages.currentImePackage]) and every ENABLED input method
+         * ([DevicePackages.inputMethodPackages])
          * as transient, which is what covers third-party keyboards (FUTO, SwiftKey, …) that are on
          * no list. The rule itself lives in ONE place, `EventClassifier.isTransient`; the companion
          * copy of it that `TransientWindowTest` used to pin was deleted (issue #76), because a test
@@ -332,16 +309,6 @@ class NudgeAccessibilityService : AccessibilityService() {
             "com.sec.android.inputmethod",
             "com.samsung.android.honeyboard",
         )
-
-        /**
-         * How long a resolved launcher set is trusted before it is re-read from PackageManager.
-         *
-         * The default home app can change (the user picks a new launcher, or installs one), and the
-         * set is only consulted when a system package is already in front, so a lazy throttled
-         * refresh costs one small binder query every few minutes at worst. A stale set degrades to
-         * the OLD behaviour (passthrough simply isn't cleared) — never to a false "user left".
-         */
-        private const val LAUNCHER_REFRESH_MS = 5 * 60_000L
 
         /**
          * Packages that answer a `CATEGORY_HOME` query but are NOT the user's home screen, and must
@@ -544,8 +511,18 @@ class NudgeAccessibilityService : AccessibilityService() {
         }
     }
 
-    /** Debounce: don't re-launch the guard overlay repeatedly for the same Settings window burst. */
-    private var lastStrictGuardLaunchTime: Long = 0L
+    /** Strict Mode's and Nuke's guard over the Settings screens that switch Nudge off. */
+    private val settingsEscape: SettingsEscapeGuard by lazy {
+        SettingsEscapeGuard(
+            service = this,
+            log = log,
+            escapeManager = entryPoint.strictModeEscapeManager(),
+            ownAppLabel = { ownAppLabel },
+            isStrictModeEnabled = { strictModeEnabledCached },
+            isNukeActive = { nukeActiveCached },
+            strictModeChallengeLength = { strictModeChallengeLengthCached }
+        )
+    }
 
     /**
      * Cached Strict Mode state, collected off-main so the hot accessibility-event path never blocks
@@ -593,13 +570,13 @@ class NudgeAccessibilityService : AccessibilityService() {
 
     /**
      * "Is this an app the user opened?" for the bounce count (#181): launchable and not a home
-     * screen, from the cached facts plus [launcherPackagesCached]. A cache miss answers "not known
+     * screen, from the cached facts plus [DevicePackages.launcherPackages]. A cache miss answers "not known
      * yet" and reads the facts here on IO; when they land, the streak is re-checked.
      */
     private val bounceCountability: AppCountability by lazy {
         AppCountability(
             facts = entryPoint.packageFacts(),
-            homePackages = { launcherPackagesCached },
+            homePackages = { devicePackages.launcherPackages },
             requestLookup = { pkg ->
                 serviceScope.launch {
                     entryPoint.packageFacts().factsFor(pkg)
@@ -610,125 +587,22 @@ class NudgeAccessibilityService : AccessibilityService() {
     }
 
     /**
-     * The whole-phone pause (issue #123). A Handler, not an alarm or WorkManager: the pause only
-     * matters while the screen is on, and a Handler dies with the process, which is the same
-     * failure direction the bounce check-in takes. [phoneNudge] is the pure state machine; this
-     * class owns the Android half (the timer, the receiver, the activity launch).
+     * The whole-phone pause (issue #123): the session, its timer and the pause screen launch. See
+     * [PhoneNudgeController].
      */
-    private val phoneNudgeHandler: Handler by lazy { Handler(Looper.getMainLooper()) }
-    private val phoneNudgeRunnable: Runnable by lazy {
-        Runnable {
-            log.d("phone nudge timer fired")
-            phoneNudge.onTimerFired(canInterrupt = canPhoneNudgeInterrupt())
-        }
-    }
-    private val phoneNudge: PhoneNudge by lazy {
-        PhoneNudge(
-            clock = { android.os.SystemClock.elapsedRealtime() },
-            onPause = ::showPhoneNudgePause,
-            schedule = { delayMs ->
-                log.d("phone nudge armed in ${delayMs}ms")
-                phoneNudgeHandler.removeCallbacks(phoneNudgeRunnable)
-                phoneNudgeHandler.postDelayed(phoneNudgeRunnable, delayMs)
-            },
-            cancelSchedule = { phoneNudgeHandler.removeCallbacks(phoneNudgeRunnable) }
+    private val phoneNudge: PhoneNudgeController by lazy {
+        PhoneNudgeController(
+            context = this,
+            log = log,
+            foregroundPackage = { entryPoint.blockLaunchGuard().foregroundPackage },
+            pipOnlyPackages = { pip.pipOnlyPackages },
+            isBlockOverlayActive = { isOverlayActive },
+            isPipExplainerActive = { PipEscapeActivity.isActive },
+            isKeyguardLocked = ::isKeyguardLockedNow
         )
     }
 
     @Volatile private var phoneNudgeEnabledCached = false
-    @Volatile private var cameraInUse = false
-    private val navigationCategoryCache = java.util.concurrent.ConcurrentHashMap<String, Boolean>()
-
-    /**
-     * The platform facts the pause policy needs (#136 review). Called only when the timer fires, so
-     * the binder reads (audio mode, keyguard, package category) stay off the event path.
-     */
-    private fun canPhoneNudgeInterrupt(): Boolean {
-        val audio =
-            getSystemService(android.content.Context.AUDIO_SERVICE) as android.media.AudioManager
-        val inCall = audio.mode == android.media.AudioManager.MODE_IN_CALL ||
-            audio.mode == android.media.AudioManager.MODE_IN_COMMUNICATION ||
-            audio.mode == android.media.AudioManager.MODE_RINGTONE
-        val uiMode =
-            getSystemService(android.content.Context.UI_MODE_SERVICE) as android.app.UiModeManager
-        val carMode = uiMode.currentModeType == android.content.res.Configuration.UI_MODE_TYPE_CAR
-        val power =
-            getSystemService(android.content.Context.POWER_SERVICE) as android.os.PowerManager
-        val foreground = entryPoint.blockLaunchGuard().foregroundPackage
-        val facts = PhoneNudgePolicy.Facts(
-            inCall = inCall,
-            // In front OR in PiP: driving with Maps over Spotify is the case that matters most.
-            navigationActive = (pipOnlyPackagesCached + listOfNotNull(foreground)).any { pkg ->
-                PhoneNudgePolicy.isNavigationPackage(pkg, isNavigationCategory(pkg))
-            },
-            carMode = carMode,
-            // The guard's sticky foreground plus the PiP explainer, which returns before the
-            // signal path and so never reaches it (#136 review).
-            ownUiInFront = foreground == packageName || PipEscapeActivity.isActive,
-            blockOverlayActive = isOverlayActive,
-            deviceLocked = isKeyguardLockedNow(),
-            screenInteractive = power.isInteractive,
-            cameraInUse = cameraInUse
-        )
-        val canInterrupt = PhoneNudgePolicy.canInterrupt(facts)
-        if (!canInterrupt) log.d("phone nudge deferred $facts")
-        return canInterrupt
-    }
-
-    private fun isNavigationCategory(packageName: String?): Boolean {
-        if (packageName == null) return false
-        navigationCategoryCache[packageName]?.let { return it }
-        val result = try {
-            packageManager.getApplicationInfo(packageName, 0).category ==
-                android.content.pm.ApplicationInfo.CATEGORY_MAPS
-        } catch (_: Exception) {
-            false
-        }
-        navigationCategoryCache[packageName] = result
-        return result
-    }
-
-    /** Camera availability for the pause policy. No CAMERA permission is needed for this callback. */
-    private val cameraAvailabilityCallback:
-        android.hardware.camera2.CameraManager.AvailabilityCallback by lazy {
-        object : android.hardware.camera2.CameraManager.AvailabilityCallback() {
-            private val unavailable =
-                java.util.Collections.synchronizedSet(mutableSetOf<String>())
-
-            override fun onCameraAvailable(cameraId: String) {
-                unavailable.remove(cameraId)
-                cameraInUse = unavailable.isNotEmpty()
-            }
-
-            override fun onCameraUnavailable(cameraId: String) {
-                unavailable.add(cameraId)
-                cameraInUse = true
-            }
-        }
-    }
-
-    /**
-     * Shows the pause. Not a block: no `UsageEvent`, no passthrough, no launch gate. The policy has
-     * already said it may interrupt; the overlay check is a belt-and-braces for a race.
-     */
-    private fun showPhoneNudgePause(pause: PhoneNudge.Pause) {
-        if (isOverlayActive) {
-            log.i("phone nudge skipped reason=overlay_active")
-            return
-        }
-        log.i("phone nudge pause minutes=${pause.minutes} seconds=${pause.seconds}")
-        try {
-            startActivity(
-                Intent(this, PhoneNudgeActivity::class.java).apply {
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
-                    putExtra(PhoneNudgeActivity.EXTRA_MINUTES, pause.minutes)
-                    putExtra(PhoneNudgeActivity.EXTRA_PAUSE_SECONDS, pause.seconds)
-                }
-            )
-        } catch (t: Throwable) {
-            log.e("phone nudge launch failed", t)
-        }
-    }
 
     /**
      * Nuke Mode, cached for the synchronous hot path exactly like [strictModeEnabledCached]:
@@ -797,99 +671,43 @@ class NudgeAccessibilityService : AccessibilityService() {
     }
 
     /**
-     * Package of the currently-selected default keyboard (IME), read from
-     * [Settings.Secure.DEFAULT_INPUT_METHOD]. Cached so the hot accessibility path can recognise
-     * ANY keyboard's window events as transient (issue #5) without a hardcoded list. Kept fresh via
-     * [imeSettingObserver] so switching keyboards is picked up.
+     * The default keyboard, every enabled keyboard and the home-screen packages, cached for the hot
+     * path. See [DevicePackages].
      */
-    @Volatile private var currentImePackage: String? = null
-
-    /**
-     * Packages that count as the HOME SCREEN, resolved from PackageManager (`CATEGORY_HOME`) rather
-     * than hardcoded, because the default launcher is user-choosable and OEM-specific. Cached like
-     * the other hot-path flags so [onAccessibilityEvent] answers "did the user go home?" with a set
-     * lookup and no binder call; refreshed lazily by [refreshLauncherPackagesIfStale].
-     *
-     * Empty until resolved (and on any failure), which degrades to the pre-fix behaviour: nothing is
-     * treated as home, so nothing is cleared.
-     */
-    @Volatile private var launcherPackagesCached: Set<String> = emptySet()
-
-    /** Main-thread only: when [launcherPackagesCached] was last read from PackageManager. */
-    private var lastLauncherResolveTime: Long = 0L
-
-    /**
-     * Packages we have already shown the picture-in-picture escape explainer for (issue #19), cached
-     * off-main from DataStore exactly like the Strict Mode / global-enabled flags so the hot path can
-     * check "have we already explained this app?" synchronously.
-     */
-    @Volatile private var pipEscapePromptedCached: Set<String> = emptySet()
-
-    /**
-     * Every keyboard to treat as transient right now: [IME_PACKAGES] plus the default and every
-     * ENABLED input method (issue #76). Read off the main thread (it is a binder call) on connect
-     * and whenever the keyboard settings change, and read on the hot path as a set lookup.
-     */
-    @Volatile private var inputMethodPackagesCached: Set<String> = IME_PACKAGES
-
-    /**
-     * The accessibility window list, as of the last window-change event (issues #76, #71, and #19's
-     * picture-in-picture before them). Null until first read, and whenever the read fails: every
-     * consumer treats null as "no window evidence", i.e. the behaviour this service had before.
-     * Main thread writes; the classifier and the launch site read.
-     */
-    @Volatile private var windowSnapshot: WindowSnapshot? = null
-
-    /** Builds [windowSnapshot]; owns the per-window owner cache. Main thread only. */
-    private val windowSnapshotReader by lazy {
-        WindowSnapshotReader(readRawWindows = ::readRawWindows, readDisplaySize = ::readDisplaySize)
+    private val devicePackages: DevicePackages by lazy {
+        DevicePackages(context = applicationContext, log = log, scope = serviceScope)
     }
 
-    /** Main-thread only: when [windowSnapshot] was last read, for the `WINDOWS_CHANGED` throttle. */
-    private var lastWindowReadAt: Long = WindowSnapshotReader.NEVER
-    private var trailingWindowReadPosted = false
-    private var lastWindowDescription: String? = null
-    private val windowReadHandler by lazy { Handler(Looper.getMainLooper()) }
-
     /**
-     * How long each package has been floating-sized (issue #119). Fed on every window read, before
-     * [windowSnapshot] is published, and asked by every floating decision: one window list cannot
-     * tell a floating window from a fullscreen app still animating into place.
+     * The accessibility window list and everything decided from it about floating windows (#71,
+     * #119): the throttled read, the settle history and the cover. See [FloatingWindows].
      */
-    private val floatingSettle = FloatingWindowSettle()
-
-    /**
-     * A blocked package that was floating-SIZED when its block launched but not yet settled
-     * (#119). The ordinary overlay went up instead; [confirmPendingFloating] re-reads the window
-     * list once the window has had time to settle and adds the #71 cover only if it really is a
-     * floating window. Written from the launch path (background) and the main thread.
-     */
-    @Volatile private var pendingFloatingTarget: String? = null
-    private val confirmPendingFloatingRead = Runnable { refreshWindowState(force = true) }
-
-    /**
-     * The cover over a blocked app's floating window (issue #71). A plain instance rather than an
-     * injected singleton: it has one owner, this service, and needs this service's context and its
-     * global BACK action.
-     */
-    private val floatingCover by lazy {
-        FloatingWindowCoverManager(
+    private val floatingWindows: FloatingWindows by lazy {
+        FloatingWindows(
+            service = this,
+            log = log,
             logger = entryPoint.nudgeLogger(),
-            onCloseRequested = {
-                log.i("floating cover close requested, pressing BACK")
-                performGlobalAction(GLOBAL_ACTION_BACK)
-            }
+            handler = windowReadHandler,
+            grantAlive = ::grantAliveFor,
+            isBlockOverlayActive = { isOverlayActive },
+            onWindowsRead = { pip.refresh(it) }
         )
     }
 
-    /**
-     * Packages whose ONLY presence on screen is a floating picture-in-picture window (issue #19).
-     *
-     * Refreshed on window-change events (a PiP window can only appear or vanish via one) and read on
-     * EVERY event as a zero-cost set lookup — which is what makes it affordable to gate the whole
-     * event pipeline on it rather than one branch of it.
-     */
-    @Volatile private var pipOnlyPackagesCached: Set<String> = emptySet()
+    /** Main-thread posts that follow the window list: trailing reads and the overlay arrival check. */
+    private val windowReadHandler by lazy { Handler(Looper.getMainLooper()) }
+
+    /** Which apps are on screen only as a picture-in-picture window, and the one-time explainer (#19). */
+    private val pip: PipEscapeTracker by lazy {
+        PipEscapeTracker(
+            context = applicationContext,
+            log = log,
+            scope = serviceScope,
+            preferences = entryPoint.nudgePreferences(),
+            activeWindowPackage = ::activeWindowPackageOrNull,
+            hasBlockedThisSession = ::hasBlockedThisSession
+        )
+    }
 
     /**
      * Starts the away clock on the user's sitting when the screen goes off (backlog F5, issue
@@ -1038,6 +856,60 @@ class NudgeAccessibilityService : AccessibilityService() {
      * `by lazy`, not lateinit, so the teardown step that cancels it can never throw on a service
      * that never connected.
      */
+    /**
+     * Time on in-app features and websites, for the daily limits that count only those (#190).
+     * Told what is on screen by [observeSurface], when the user leaves by [clearOverlays],
+     * [evaluateForegroundPackage], [onWentHome] and [hideAllOverlays], and confirmed by both clocks'
+     * ticks. Every call is a few map operations; the recorder writes in batches off this thread.
+     */
+    private val surfaceTime by lazy { entryPoint.surfaceTimeRecorder() }
+
+    /** [recordedSurfacesFor]'s answer for the last rule list it saw, by identity. */
+    private var recordedSurfacesCache: Pair<List<BlockRuleData>, Set<String>>? = null
+
+    /**
+     * The surfaces some enabled rule names (`LimitScope.recordedSurfaces`), worked out once per rule
+     * snapshot. Before the first snapshot nothing is recorded, which can only under-count.
+     */
+    private fun recordedSurfaces(): Set<String> {
+        val rules = entryPoint.ruleSnapshotSource().snapshot.value?.ruleData ?: return emptySet()
+        recordedSurfacesCache?.let { (cachedFor, keys) -> if (cachedFor === rules) return keys }
+        return LimitScope.recordedSurfaces(rules).also { recordedSurfacesCache = rules to it }
+    }
+
+    /**
+     * [key] (a [SurfaceKey]; null: nothing a rule names) is on screen in [owner]. A surface no rule
+     * names is recorded as nothing. When what is counting changes, the daily-limit readout and its
+     * enforcement are re-read at once rather than on the next 30-second tick, so moving from the
+     * Home feed onto Reels with that limit spent blocks Reels straight away.
+     */
+    private fun observeSurface(key: String?, owner: String) {
+        if (!surfaceTime.observe(key?.takeIf { it in recordedSurfaces() }, owner)) return
+        serviceScope.launch(Dispatchers.Main) {
+            if (!::timeRemainingHandler.isInitialized) return@launch
+            timeRemainingHandler.resetDebounce()
+            timeRemainingHandler.maybeUpdate(owner)
+        }
+    }
+
+    /** The in-app feature on screen in [packageName], as far as limits care, or null. */
+    private fun featureOnScreen(packageName: String): String? =
+        SurfaceKey.featureOf(surfaceTime.currentSurfaceIn(packageName), packageName)
+
+    /**
+     * The daily limit that applies to what is on screen in [packageName] now, with its time left
+     * (#190): the feature on screen in an app, the website in a browser's URL bar.
+     */
+    private suspend fun dailyBudgetOnScreen(packageName: String): DailyBudget? {
+        val browser = entryPoint.webDomainDetector().isBrowser(packageName)
+        return entryPoint.evaluateBlockUseCase().budgetOnScreen(
+            packageName = packageName,
+            browser = browser,
+            detectedFeature = if (browser) null else featureOnScreen(packageName),
+            urlBarText = if (browser) currentUrlBarText(packageName) else null
+        )
+    }
+
     private val boundaryWatch by lazy {
         ScheduleBoundaryWatch(
             scheduler = HandlerScheduler(),
@@ -1054,7 +926,8 @@ class NudgeAccessibilityService : AccessibilityService() {
                 }
             },
             deviceReady = { isPastKeyguardNow() },
-            onBoundary = { recheckForegroundAtBoundary() },
+            // The watch fires on the main looper; the re-check reads the window off it (K021).
+            onBoundary = { serviceScope.launch { recheckForegroundAtBoundary() } },
             logger = entryPoint.nudgeLogger()
         )
     }
@@ -1132,110 +1005,6 @@ class NudgeAccessibilityService : AccessibilityService() {
         )
     }
 
-    /** Refreshes [currentImePackage] whenever the default keyboard changes. */
-    private val imeSettingObserver by lazy {
-        object : ContentObserver(Handler(Looper.getMainLooper())) {
-            override fun onChange(selfChange: Boolean) {
-                refreshCurrentImePackage()
-            }
-        }
-    }
-
-    /**
-     * The Android half of [WindowSnapshotReader]: the raw window list. Throws on failure; the reader
-     * turns that into "no snapshot".
-     *
-     * Owners are resolved lazily through [RawWindow.resolvePackage] and only for application
-     * windows the reader has not seen before (`getRoot` is a binder read per window).
-     * `isInPictureInPictureMode` is API 26, the minSdk.
-     */
-    private fun readRawWindows(): List<RawWindow> = windows.orEmpty().map { window ->
-        val rect = android.graphics.Rect()
-        window.getBoundsInScreen(rect)
-        RawWindow(
-            windowId = window.id,
-            kind = when (window.type) {
-                AccessibilityWindowInfo.TYPE_APPLICATION -> WindowKind.APPLICATION
-                AccessibilityWindowInfo.TYPE_INPUT_METHOD -> WindowKind.INPUT_METHOD
-                AccessibilityWindowInfo.TYPE_SYSTEM -> WindowKind.SYSTEM
-                AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY -> WindowKind.ACCESSIBILITY_OVERLAY
-                else -> WindowKind.OTHER
-            },
-            isActive = window.isActive,
-            isFocused = window.isFocused,
-            isPictureInPicture = window.isInPictureInPictureMode,
-            bounds = WindowBounds(rect.left, rect.top, rect.right, rect.bottom),
-            resolvePackage = { window.root?.packageName?.toString() }
-        )
-    }
-
-    /** The physical display size in the CURRENT orientation, or null if it cannot be read. */
-    @Suppress("DEPRECATION")
-    private fun readDisplaySize(): Pair<Int, Int>? {
-        val wm = getSystemService(WINDOW_SERVICE) as? android.view.WindowManager ?: return null
-        return if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
-            val b = wm.maximumWindowMetrics.bounds
-            b.width() to b.height()
-        } else {
-            val p = android.graphics.Point()
-            wm.defaultDisplay.getRealSize(p)
-            p.x to p.y
-        }.takeIf { it.first > 0 && it.second > 0 }
-    }
-
-    /**
-     * Re-read the window list and run everything that hangs off it: picture-in-picture (#19) and
-     * the floating-window cover (#71). The classifier reads the result on this same event.
-     *
-     * @param force re-read even inside the throttle. True for `TYPE_WINDOW_STATE_CHANGED`: the
-     *   platform recomputes the window list right before dispatching that event, so a fresh read is
-     *   the only one guaranteed to show the window it is about (the classifier's evidence depends on
-     *   it). `TYPE_WINDOWS_CHANGED` arrives in bursts, so it is throttled, with ONE trailing read so
-     *   the last change of a burst (a floating window closing) is never missed.
-     */
-    private fun refreshWindowState(force: Boolean) {
-        val now = android.os.SystemClock.uptimeMillis()
-        if (!WindowSnapshotReader.shouldRead(force, lastWindowReadAt, now)) {
-            if (!trailingWindowReadPosted) {
-                trailingWindowReadPosted = true
-                windowReadHandler.postDelayed({
-                    trailingWindowReadPosted = false
-                    refreshWindowState(force = true)
-                }, WindowSnapshotReader.THROTTLE_MS)
-            }
-            return
-        }
-        lastWindowReadAt = now
-        val snapshot = windowSnapshotReader.read()
-        // Observed BEFORE it is published, so any snapshot a floating decision reads has a history.
-        floatingSettle.observe(snapshot, now)
-        windowSnapshot = snapshot
-        val description = WindowSnapshotReader.describe(snapshot)
-        if (description != lastWindowDescription) {
-            lastWindowDescription = description
-            log.d("windows changed $description")
-        }
-        refreshPipOnlyPackages(snapshot)
-        maintainFloatingCover(snapshot)
-        confirmPendingFloating(snapshot, now)
-    }
-
-    /**
-     * Keep the floating-window cover honest after the window list changed (issue #71): move it with
-     * the window, and take it off when the window is gone or fullscreen, or the user has earned
-     * their way in. Decided by [FloatingWindowCover.maintain]; nothing here re-states the rule.
-     */
-    private fun maintainFloatingCover(snapshot: WindowSnapshot?) {
-        val covered = floatingCover.coveredPackage() ?: return
-        val effect = FloatingWindowCover.maintain(
-            snapshot = snapshot,
-            covered = covered,
-            shownBounds = floatingCover.shownBounds(),
-            grantAlive = grantAliveFor(covered)
-        )
-        floatingCover.apply(effect)
-    }
-
     /**
      * Has the user earned their way into [packageName] (a completed delay, or the daily emergency
      * pass)? Read-only: unlike [grantLetsThrough] this launches nothing. Nuke skips every grant, so a
@@ -1248,216 +1017,6 @@ class NudgeAccessibilityService : AccessibilityService() {
         if (isNukedNow(packageName)) return false
         return passthroughEarned(packageName, entryPoint.passthroughManager()) ||
             entryPoint.emergencyPassManager().isPassActive(packageName)
-    }
-
-    /**
-     * The settled floating verdict for [packageName] against the current window list (#119). Every
-     * floating decision in this service goes through here, never through a bare
-     * `WindowSnapshot.isFloating`: one list cannot tell a floating window from a launch animation.
-     */
-    private fun floatingVerdictFor(packageName: String, snapshot: WindowSnapshot? = windowSnapshot): FloatingVerdict =
-        floatingSettle.verdict(
-            snapshot = snapshot,
-            packageName = packageName,
-            nowMs = android.os.SystemClock.uptimeMillis(),
-            covered = floatingCover.coveredPackage() == packageName
-        )
-
-    /**
-     * A block is about to be shown for [targetPackage]. If it is FLOATING (issue #71), the overlay
-     * alone cannot block it: cover the window, and press BACK on it once while it holds focus.
-     *
-     * Only once the window has SETTLED at a floating size (#119). A window that is merely
-     * floating-sized right now may be a fullscreen app caught mid-launch-animation, and BACK on that
-     * destroys the activity the user is waiting to enter. That case gets the ordinary overlay, and
-     * [confirmPendingFloating] adds the cover later if the window turns out to be floating after all.
-     *
-     * @return true when the target is floating, so the caller can skip relaunching an overlay that
-     *   is already up underneath it.
-     */
-    private fun coverIfFloating(targetPackage: String): Boolean {
-        val snapshot = windowSnapshot
-        val bounds = when (val verdict = floatingVerdictFor(targetPackage, snapshot)) {
-            FloatingVerdict.NotFloating -> return false
-            is FloatingVerdict.Unsettled -> {
-                deferFloatingCover(targetPackage, verdict)
-                return false
-            }
-            is FloatingVerdict.Settled -> verdict.bounds
-        }
-        // BACK FIRST, before the cover and before any overlay launch: it goes to the window with
-        // input focus, and the overlay activity will take focus the moment it starts. Pressed on
-        // the overlay instead, BACK would read as a walk-away.
-        FloatingWindowCover.backTarget(snapshot, targetPackage, floatingCover.backPressedWindows())?.let { id ->
-            floatingCover.noteBackPressed(id)
-            log.i("floating window blocked, pressing BACK once package=$targetPackage window=$id")
-            performGlobalAction(GLOBAL_ACTION_BACK)
-        }
-        floatingCover.apply(FloatingCoverEffect.Show(targetPackage, bounds))
-        return true
-    }
-
-    /**
-     * [targetPackage] is floating-sized but unsettled: block it as fullscreen now, and re-read the
-     * window list once it has had time to settle. Safe from any thread (Handler posts are).
-     */
-    private fun deferFloatingCover(targetPackage: String, verdict: FloatingVerdict.Unsettled) {
-        pendingFloatingTarget = targetPackage
-        log.i(
-            "floating-sized window not settled, blocking as fullscreen package=$targetPackage " +
-                "bounds=${verdict.bounds.width}x${verdict.bounds.height} recheckInMs=${verdict.recheckInMs}"
-        )
-        windowReadHandler.removeCallbacks(confirmPendingFloatingRead)
-        windowReadHandler.postDelayed(confirmPendingFloatingRead, verdict.recheckInMs)
-    }
-
-    /**
-     * Settle the question [deferFloatingCover] left open, on every window read until it is answered.
-     *
-     *  - No longer floating: it was a fullscreen app animating in (#119's Clock, which our own overlay
-     *    then occluded). The ordinary overlay was the right block. Nothing to do.
-     *  - Still unsettled: ask again later.
-     *  - Settled: it is a real floating window (#71). Cover it, if its block is still up and the
-     *    user has not earned their way in meanwhile.
-     */
-    private fun confirmPendingFloating(snapshot: WindowSnapshot?, nowMs: Long) {
-        val target = pendingFloatingTarget ?: return
-        when (val verdict = floatingSettle.verdict(snapshot, target, nowMs)) {
-            FloatingVerdict.NotFloating -> {
-                pendingFloatingTarget = null
-                log.i("floating-sized window settled as not floating package=$target")
-            }
-            is FloatingVerdict.Unsettled -> {
-                windowReadHandler.removeCallbacks(confirmPendingFloatingRead)
-                windowReadHandler.postDelayed(confirmPendingFloatingRead, verdict.recheckInMs)
-            }
-            is FloatingVerdict.Settled -> {
-                pendingFloatingTarget = null
-                if (isOverlayActive && !grantAliveFor(target)) {
-                    log.i("floating-sized window settled as floating, covering package=$target")
-                    coverIfFloating(target)
-                } else {
-                    log.d("floating window settled with no live block package=$target")
-                }
-            }
-        }
-    }
-
-    /**
-     * Recompute [pipOnlyPackagesCached] (issue #19) from [snapshot]. Called on every window read.
-     *
-     * The active-window read happens only when something is actually in PiP, so the steady-state
-     * cost of this is nothing beyond the window read itself.
-     *
-     * When the set CHANGES we log it and run the explainer decision. Doing both here rather than
-     * per-event is what keeps the logging bounded — and the log line is unconditional, which the
-     * previous implementation got wrong: it logged only in the branch that actually showed the
-     * explainer, so the field failure produced total silence with no way to tell whether detection
-     * had fired and been suppressed, or never fired at all.
-     */
-    private fun refreshPipOnlyPackages(snapshot: WindowSnapshot?) {
-        // The same filter #19's field failure produced (application windows only, a set), now fed
-        // from the one window read instead of a second `getWindows()` of its own. An unreadable list
-        // is "nothing in PiP", exactly as before.
-        val inPip = PipWindowProbe.pipPackages(
-            snapshot?.windows.orEmpty().map {
-                PipWindow(
-                    packageName = it.packageName,
-                    isPictureInPicture = it.isPictureInPicture,
-                    isApplicationWindow = it.kind == WindowKind.APPLICATION
-                )
-            }
-        )
-        val next = if (inPip.isEmpty()) {
-            emptySet()
-        } else {
-            PipWindowProbe.pipOnlyPackages(inPip, activeWindowPackageOrNull())
-        }
-        if (next == pipOnlyPackagesCached) return
-
-        pipOnlyPackagesCached = next
-        log.i("picture-in-picture windows changed pipOnly=$next")
-        next.forEach { maybeExplainPipEscape(it) }
-    }
-
-    /**
-     * Show the picture-in-picture explainer for [packageName], at most once ever (issue #19).
-     *
-     * Gated on [hasBlockedThisSession]: an app floating in PiP is unremarkable, an app we were
-     * blocking floating in PiP is the escape worth explaining. Both suppression reasons are logged,
-     * because "detection fired but stayed silent" and "detection never fired" are indistinguishable
-     * from the outside and that ambiguity cost a whole release cycle.
-     */
-    private fun maybeExplainPipEscape(packageName: String) {
-        if (!hasBlockedThisSession(packageName)) {
-            log.d(
-                "pip escape not explained package=$packageName reason=never_blocked_this_session"
-            )
-            return
-        }
-        if (packageName in pipEscapePromptedCached) {
-            log.d(
-                "pip escape not explained package=$packageName reason=already_explained"
-            )
-            return
-        }
-
-        // Mark before the DataStore write and before starting the activity, so a burst of window
-        // changes cannot stack explainers while the write is in flight.
-        pipEscapePromptedCached = pipEscapePromptedCached + packageName
-        serviceScope.launch {
-            entryPoint.nudgePreferences().recordPipEscapePrompted(packageName)
-        }
-
-        log.i(
-            "picture-in-picture escape detected package=$packageName — explaining once"
-        )
-
-        val intent = Intent(applicationContext, PipEscapeActivity::class.java).apply {
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
-            putExtra(PipEscapeActivity.EXTRA_PACKAGE_NAME, packageName)
-        }
-        applicationContext.startActivity(intent)
-    }
-
-    /**
-     * Re-read the home-screen packages if the cached set is older than [LAUNCHER_REFRESH_MS].
-     *
-     * Called from [onAccessibilityEvent] on every `TYPE_WINDOW_STATE_CHANGED`, because the
-     * classifier needs the launcher set to answer "is this Home?" and now runs BEFORE the branch
-     * that used to own this call. The per-event cost is one `Long` comparison; the throttle means
-     * the worst case is still one small `queryIntentActivities` every five minutes.
-     */
-    private fun refreshLauncherPackagesIfStale(now: Long) {
-        if (now - lastLauncherResolveTime < LAUNCHER_REFRESH_MS) return
-        lastLauncherResolveTime = now
-        launcherPackagesCached = resolveLauncherPackages()
-    }
-
-    /**
-     * Ask PackageManager which packages can act as the home screen: the CURRENT default first (the
-     * one Home actually goes to), plus every installed home-capable app so switching launchers is
-     * covered between refreshes. `QUERY_ALL_PACKAGES` in the manifest makes the query complete on
-     * API 30+.
-     *
-     * Fails soft to an empty set — an unresolvable launcher means "we cannot tell when the user goes
-     * home", which is exactly how this service behaved before, not a licence to guess.
-     */
-    private fun resolveLauncherPackages(): Set<String> = try {
-        val homeIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
-        val candidates = mutableListOf<String?>()
-        candidates += packageManager
-            .resolveActivity(homeIntent, PackageManager.MATCH_DEFAULT_ONLY)
-            ?.activityInfo?.packageName
-        packageManager
-            .queryIntentActivities(homeIntent, PackageManager.MATCH_DEFAULT_ONLY)
-            .mapTo(candidates) { it.activityInfo?.packageName }
-        sanitizeLauncherPackages(candidates, applicationContext.packageName).also {
-            log.d("launcher packages resolved packages=$it")
-        }
-    } catch (e: Exception) {
-        log.w("failed to resolve launcher packages", e)
-        emptySet()
     }
 
     /**
@@ -1516,27 +1075,7 @@ class NudgeAccessibilityService : AccessibilityService() {
                 "keepPassOnShortTrips=${entryPoint.passthroughManager().keepsPassOnShortTrips}"
         )
         endWebSession("went_home")
-    }
-
-    private fun refreshCurrentImePackage() {
-        currentImePackage = try {
-            Settings.Secure.getString(
-                contentResolver,
-                Settings.Secure.DEFAULT_INPUT_METHOD
-            )?.substringBefore('/')?.takeIf { it.isNotBlank() }
-        } catch (_: Exception) {
-            null
-        }
-        // Every ENABLED keyboard too (issue #76). `getEnabledInputMethodList` is a binder call, so
-        // it is read off the main thread; until it lands the static floor plus the default
-        // keyboard above still apply, and a failed read keeps whatever was last known.
-        serviceScope.launch {
-            try {
-                inputMethodPackagesCached = IME_PACKAGES + InputMethods.enabledPackages(applicationContext)
-            } catch (e: Exception) {
-                log.w("failed to read enabled input methods", e)
-            }
-        }
+        surfaceTime.stop()
     }
 
     override fun onServiceConnected() {
@@ -1569,17 +1108,42 @@ class NudgeAccessibilityService : AccessibilityService() {
         entryPoint.counterOverlayManager().setServiceContext(this)
         entryPoint.timeRemainingOverlayManager().setServiceContext(this)
         entryPoint.tabCoverOverlayManager().setServiceContext(this)
-        floatingCover.setServiceContext(this)
+        floatingWindows.cover.setServiceContext(this)
 
+        buildHandlers()
+
+        log.i("accessibility service connected")
+
+        // Track the active keyboard so its window events are recognised as transient (issue #5),
+        // and keep it fresh if the user switches keyboards.
+        devicePackages.refreshCurrentImePackage()
+
+        // Which packages are the home screen — needed to tell "the user went home" (clears
+        // passthrough) apart from the rest of SYSTEM_PACKAGES (transient, must not clear).
+        devicePackages.refreshLauncherPackagesIfStale(System.currentTimeMillis())
+        devicePackages.observeKeyboardSettings()
+
+        registerReceivers()
+        phoneNudge.registerCameraCallback()
+
+        startStateCollectors()
+    }
+
+    /**
+     * Build the handlers that need a connected service. Each is a `lateinit` field, so anything
+     * [onDestroy] can reach must ask `isInitialized` first (ServiceTeardownContractTest).
+     */
+    private fun buildHandlers() {
         val passthrough = entryPoint.passthroughManager()
         passthroughManagerInstance = passthrough
 
         timeRemainingHandler = TimeRemainingHandler(
             timeRemainingOverlayManager = entryPoint.timeRemainingOverlayManager(),
-            usageRepository = entryPoint.usageRepository(),
+            // The limit that applies to what is on screen (#190): a limit on Reels counts and
+            // enforces only on Reels, a browser's only on its websites.
+            budgets = { dailyBudgetOnScreen(it) },
             preferences = entryPoint.nudgePreferences(),
             counterCache = counterCache,
-            passthroughManager = passthrough,
             logger = entryPoint.nudgeLogger(),
             serviceScope = serviceScope,
             // THE CLOCK REPORTS, IT DOES NOT DECIDE (v1.18.4).
@@ -1617,7 +1181,7 @@ class NudgeAccessibilityService : AccessibilityService() {
             logger = entryPoint.nudgeLogger(),
             // A kick is a wall too. A web kick is keyed by `web:<domain>`, not a package, so it is
             // reported as the browser the user was actually in, plus the site that was kicked.
-            onKicked = { key -> bounceCheckIn.onKicked(key, webSessionUsageProvider.browserPackage) },
+            onKicked = { key -> bounceCheckIn.onKicked(key, webSessions.browserPackage) },
             // Prefer the accessibility global action, exactly as EmergencyPassManager does: a HOME
             // intent is not always honoured from inside another app's task, and a kick that leaves
             // the user sitting in the app they were meant to be removed from is a silent failure.
@@ -1648,21 +1212,23 @@ class NudgeAccessibilityService : AccessibilityService() {
             logger = entryPoint.nudgeLogger(),
             label = "app"
         )
-        webClock = ForegroundClock(
+        // The same time-based auto-kick, for websites, on a clock of its own.
+        webSessions = WebSessions(
             scope = serviceScope,
             tickIntervalMs = FOREGROUND_TICK_MS,
+            log = log,
             logger = entryPoint.nudgeLogger(),
-            label = "web"
-        )
-
-        // The same time-based auto-kick, for websites. Only the clock differs: a `web:` key has no
-        // UsageStatsManager stream of its own, so it reads the browser's.
-        webSessionUsageProvider = WebSessionUsageProvider(entryPoint.usageRepository())
-        autoKickWebTimeHandler = AutoKickTimeHandler(
             counterCache = counterCache,
             interactionTracker = entryPoint.interactionTracker(),
-            usageProvider = webSessionUsageProvider,
-            logger = entryPoint.nudgeLogger()
+            usage = entryPoint.usageRepository(),
+            surfaceTime = surfaceTime,
+            emergencyPass = entryPoint.emergencyPassManager(),
+            passthrough = entryPoint.passthroughManager(),
+            autoKickExecutor = autoKickExecutor,
+            isGloballyEnabled = { globalEnabledCached },
+            observeSurface = ::observeSurface,
+            dailyBudgetOnScreen = ::dailyBudgetOnScreen,
+            enforceExhaustedBudget = ::enforceExhaustedBudget
         )
 
         interactionHandler = InteractionHandler(
@@ -1674,33 +1240,13 @@ class NudgeAccessibilityService : AccessibilityService() {
             logger = entryPoint.nudgeLogger(),
             autoKickExecutor = autoKickExecutor
         )
+    }
 
-        log.i("accessibility service connected")
-
-        // Track the active keyboard so its window events are recognised as transient (issue #5),
-        // and keep it fresh if the user switches keyboards.
-        refreshCurrentImePackage()
-
-        // Which packages are the home screen — needed to tell "the user went home" (clears
-        // passthrough) apart from the rest of SYSTEM_PACKAGES (transient, must not clear).
-        refreshLauncherPackagesIfStale(System.currentTimeMillis())
-        try {
-            contentResolver.registerContentObserver(
-                Settings.Secure.getUriFor(Settings.Secure.DEFAULT_INPUT_METHOD),
-                false,
-                imeSettingObserver
-            )
-            // The ENABLED list too (issue #76): every enabled keyboard is transient, not only the
-            // default. One observer for both; `unregisterContentObserver` drops both registrations.
-            contentResolver.registerContentObserver(
-                Settings.Secure.getUriFor(Settings.Secure.ENABLED_INPUT_METHODS),
-                false,
-                imeSettingObserver
-            )
-        } catch (e: Exception) {
-            log.w("failed to observe default IME setting", e)
-        }
-
+    /**
+     * Register the runtime broadcast receivers. Each registration fails on its own: one that cannot
+     * register must not take the others, or the connect, with it.
+     */
+    private fun registerReceivers() {
         // Backlog F5: a completed delay must not survive a locked phone. Registered here rather
         // than in the manifest because ACTION_SCREEN_OFF is a protected broadcast the system only
         // delivers to runtime-registered receivers.
@@ -1741,16 +1287,10 @@ class NudgeAccessibilityService : AccessibilityService() {
             // Degrades to re-arming at the next rule change, screen-on or boundary, never to a block.
             log.w("failed to register time change receiver", e)
         }
-        try {
-            (getSystemService(android.content.Context.CAMERA_SERVICE) as
-                android.hardware.camera2.CameraManager).registerAvailabilityCallback(
-                cameraAvailabilityCallback,
-                Handler(Looper.getMainLooper())
-            )
-        } catch (e: Exception) {
-            log.w("failed to register camera availability callback", e)
-        }
+    }
 
+    /** Start the collectors that keep the service's cached settings and rule state current. */
+    private fun startStateCollectors() {
         // The first-unlock stamp can move AFTER the app in front was already decided: the app opened
         // straight after an unlock can be evaluated before the DataStore write returns, and after a
         // reboot the fallback writes on the same event that evaluates. When the stamp the evaluator
@@ -1761,11 +1301,10 @@ class NudgeAccessibilityService : AccessibilityService() {
             firstUnlockState.stamp.collect { stamp ->
                 if (FirstUnlockWindow.stampChanged(previous, stamp)) {
                     previous = stamp
-                    withContext(Dispatchers.Main) {
-                        reevaluateForegroundForFirstUnlock()
-                        // A first-unlock window's END moved with its anchor (#170).
-                        boundaryWatch.rearm("first_unlock")
-                    }
+                    // The window is read OFF the main thread, then evaluated on it (K021).
+                    reevaluateForegroundForFirstUnlock()
+                    // A first-unlock window's END moved with its anchor (#170).
+                    withContext(Dispatchers.Main) { boundaryWatch.rearm("first_unlock") }
                 }
             }
         }
@@ -1793,10 +1332,19 @@ class NudgeAccessibilityService : AccessibilityService() {
                 withContext(Dispatchers.Main) {
                     if (enabled) boundaryWatch.rearm("global_on") else boundaryWatch.cancel()
                 }
-                // The monitor service's existence must track the master toggle, not track whether
-                // the phone has rebooted since install. It is also what tells the user when the OS
-                // has stopped THIS service, so it has to be running whenever Nudge is on.
-                NudgeMonitorService.sync(applicationContext, enabled)
+            }
+        }
+
+        // The monitor service's existence must track whether monitoring should run, not whether
+        // the phone has rebooted since install. It is also what tells the user when the OS has
+        // stopped THIS service, so it has to be running whenever Nudge is on and set up.
+        // shouldMonitor, not isGlobalEnabled: this service binds the moment onboarding gets the
+        // accessibility grant, and starting the monitor then (toggle on by default) put a "Nudge is
+        // active" notification up mid-onboarding that MainActivity, which gates on onboarding,
+        // stopped again. One answer for every caller: NudgePreferences.shouldMonitor.
+        serviceScope.launch {
+            entryPoint.nudgePreferences().shouldMonitor.collect { shouldMonitor ->
+                NudgeMonitorService.sync(applicationContext, shouldMonitor)
             }
         }
 
@@ -1861,7 +1409,8 @@ class NudgeAccessibilityService : AccessibilityService() {
                         "newlyNuked=${newlyNuked.size}"
                 )
                 if (newlyNuked.isNotEmpty()) {
-                    withContext(Dispatchers.Main) { reevaluateForegroundForNuke(newlyNuked) }
+                    // Reads the window off the main thread, evaluates on it (K021).
+                    reevaluateForegroundForNuke(newlyNuked)
                 }
             }
         }
@@ -1870,7 +1419,7 @@ class NudgeAccessibilityService : AccessibilityService() {
         // off-main so the check is synchronous on the event path.
         serviceScope.launch {
             entryPoint.nudgePreferences().pipEscapePromptedPackages.collect { raw ->
-                pipEscapePromptedCached = PipEscapeLedger.parse(raw)
+                pip.setPrompted(PipEscapeLedger.parse(raw))
             }
         }
 
@@ -1899,7 +1448,9 @@ class NudgeAccessibilityService : AccessibilityService() {
             // user did anything (`PassthroughManager.onObservationResumed` makes the same call for
             // the same reason), so this restores observation and lets the ordinary tick decide,
             // gated and counted like any other block, rather than re-blocking on reconnect.
-            withContext(Dispatchers.Main) { restartForegroundClockAfterRebind() }
+            //
+            // The window is read OFF the main thread and the clock started on it (K021).
+            restartForegroundClockAfterRebind()
         }
     }
 
@@ -1914,17 +1465,13 @@ class NudgeAccessibilityService : AccessibilityService() {
      * package nothing clock-driven is configured for. [updateForegroundTimeTicker] makes that last
      * call itself.
      */
-    private fun restartForegroundClockAfterRebind() {
-        val front = try {
-            rootInActiveWindow?.packageName?.toString()
-        } catch (e: Exception) {
-            log.w("could not read the active window after rebind", e)
-            null
+    private suspend fun restartForegroundClockAfterRebind() {
+        readFrontThenOnMain("rebind") { front ->
+            if (front.isBlank() || front == packageName) return@readFrontThenOnMain
+            if (counterCache.getEntry(front)?.needsForegroundTimeTick != true) return@readFrontThenOnMain
+            log.i("foreground clock restarted after rebind package=$front")
+            updateForegroundTimeTicker(front)
         }
-        if (front.isNullOrBlank() || front == packageName) return
-        if (counterCache.getEntry(front)?.needsForegroundTimeTick != true) return
-        log.i("foreground clock restarted after rebind package=$front")
-        updateForegroundTimeTicker(front)
     }
 
     /**
@@ -1943,22 +1490,28 @@ class NudgeAccessibilityService : AccessibilityService() {
      * anchor. Same shape as [reevaluateForegroundForNuke]: the active window, the debounce spent, and
      * the ordinary evaluation on Main so the launch gate and the row are the usual ones.
      */
-    private fun reevaluateForegroundForFirstUnlock() {
+    private suspend fun reevaluateForegroundForFirstUnlock() {
+        // Checked before the read only to skip a binder call nobody needs; the answer that counts
+        // is the one on main, below.
         if (!globalEnabledCached) return
-        val front = activeWindowPackageOrNull() ?: return
-        if (front == packageName) return
-        log.i("first-unlock stamp moved, re-evaluating package=$front")
-        lastEvalTime = 0L
-        evaluateForegroundPackage(front)
+        readFrontThenOnMain("first_unlock") { front ->
+            if (!globalEnabledCached || front == packageName) return@readFrontThenOnMain
+            log.i("first-unlock stamp moved, re-evaluating package=$front")
+            lastEvalTime = 0L
+            evaluateForegroundPackage(front)
+        }
     }
 
-    private fun reevaluateForegroundForNuke(newlyNuked: Set<String>) {
+    private suspend fun reevaluateForegroundForNuke(newlyNuked: Set<String>) {
         if (!globalEnabledCached) return
-        val front = activeWindowPackageOrNull() ?: return
-        if (front == packageName || front !in newlyNuked) return
-        log.i("nuke started over the app in front package=$front")
-        lastEvalTime = 0L
-        evaluateForegroundPackage(front)
+        readFrontThenOnMain("nuke") { front ->
+            if (!globalEnabledCached || front == packageName || front !in newlyNuked) {
+                return@readFrontThenOnMain
+            }
+            log.i("nuke started over the app in front package=$front")
+            lastEvalTime = 0L
+            evaluateForegroundPackage(front)
+        }
     }
 
     /**
@@ -1972,16 +1525,35 @@ class NudgeAccessibilityService : AccessibilityService() {
      * (groups spec 534-537). Gated by [ScheduleBoundaryWatch.recheckTarget]: a block screen that is
      * up owns its own end (`BlockOverlayActivity.scheduleBlockEnd`).
      */
-    private fun recheckForegroundAtBoundary() {
-        val front = ScheduleBoundaryWatch.recheckTarget(
-            globalEnabled = globalEnabledCached,
-            overlayActive = isOverlayActive,
-            frontPackage = activeWindowPackageOrNull(),
-            ownPackage = packageName
-        ) ?: return
-        log.i("schedule boundary re-check package=$front")
-        lastEvalTime = 0L
-        evaluateForegroundPackage(front)
+    private suspend fun recheckForegroundAtBoundary() {
+        if (!globalEnabledCached) return
+        readFrontThenOnMain("boundary") { read ->
+            val front = ScheduleBoundaryWatch.recheckTarget(
+                globalEnabled = globalEnabledCached,
+                overlayActive = isOverlayActive,
+                frontPackage = read,
+                ownPackage = packageName
+            ) ?: return@readFrontThenOnMain
+            log.i("schedule boundary re-check package=$front")
+            lastEvalTime = 0L
+            evaluateForegroundPackage(front)
+        }
+    }
+
+    /**
+     * The four re-evaluators that look at the app in front with no window event of their own
+     * (first unlock, Nuke, a schedule boundary, a rebind) read it HERE: off the main thread, with
+     * [act] run on main only if no foreground-moving window event was handled during the read
+     * (K021, [OffMainForegroundRead]). Unreadable means do nothing, as it always did.
+     */
+    private suspend fun readFrontThenOnMain(reason: String, act: (String) -> Unit) {
+        val outcome = offMainForegroundRead.thenOnMain(act)
+        if (outcome is OffMainForegroundRead.Outcome.Superseded) {
+            log.i(
+                "window read superseded by a window event, not re-evaluating reason=$reason " +
+                    "package=${outcome.packageName}"
+            )
+        }
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
@@ -1991,7 +1563,7 @@ class NudgeAccessibilityService : AccessibilityService() {
         // moved (issue #71). The window list is the one thing it is evidence about, so read it
         // first. Not a return, and nothing is classified from it: there is no package to classify.
         if (event.eventType == AccessibilityEvent.TYPE_WINDOWS_CHANGED && event.packageName == null) {
-            refreshWindowState(force = false)
+            floatingWindows.refresh(force = false)
         }
         val packageName = event.packageName?.toString() ?: return
 
@@ -2033,7 +1605,7 @@ class NudgeAccessibilityService : AccessibilityService() {
         // a `TYPE_WINDOW_STATE_CHANGED` always re-reads: the platform recomputes the list right
         // before dispatching one, so only a fresh read shows the window this event is about.
         if (record.type.isWindowChange) {
-            refreshWindowState(force = record.type == A11yEventType.WINDOW_STATE_CHANGED)
+            floatingWindows.refresh(force = record.type == A11yEventType.WINDOW_STATE_CHANGED)
         }
 
         // CLASSIFY ONCE, AND APPLY THE SITTING ONCE, AHEAD OF EVERY EARLY RETURN BELOW.
@@ -2051,13 +1623,13 @@ class NudgeAccessibilityService : AccessibilityService() {
         // re-create this bug class: there is nothing left below it to skip.
         // Pinned at source level by `EventDispatchOrderContractTest`.
         if (record.type == A11yEventType.WINDOW_STATE_CHANGED) {
-            refreshLauncherPackagesIfStale(System.currentTimeMillis())
+            devicePackages.refreshLauncherPackagesIfStale(System.currentTimeMillis())
         }
         val signal = eventClassifier.classify(
             record = record,
-            currentImePackage = currentImePackage,
-            launcherPackages = launcherPackagesCached,
-            pipOnlyPackages = pipOnlyPackagesCached
+            currentImePackage = devicePackages.currentImePackage,
+            launcherPackages = devicePackages.launcherPackages,
+            pipOnlyPackages = pip.pipOnlyPackages
         )
         applyForegroundSignal(signal)
 
@@ -2103,7 +1675,7 @@ class NudgeAccessibilityService : AccessibilityService() {
             // back in over the overlay is floating-sized for a few frames; reading that as "not a
             // bypass" would leave the user in the app with the overlay gone and the flag still up.
             val floating = signal is ForegroundSignal.AppWindow &&
-                floatingVerdictFor(signal.packageName) is FloatingVerdict.Settled
+                floatingWindows.verdictFor(signal.packageName) is FloatingVerdict.Settled
             if (entryPoint.blockLaunchGuard().isGenuineBypass(record.type, signal, floating)) {
                 markOverlayInactive()
                 log.i(
@@ -2163,7 +1735,7 @@ class NudgeAccessibilityService : AccessibilityService() {
         // lock, not a spurious re-block. Widening the classifier to carry it would put an
         // enforcement concern inside the thing that decides what is on screen.
         if (packageName in StrictModeEscapeGuard.SETTINGS_PACKAGES && record.type.isWindowChange) {
-            maybeGuardSettingsEscape(packageName)
+            settingsEscape.maybeGuardSettingsEscape(packageName)
             // fall through to the system-surface handling below (clears any stale counter overlays)
         }
 
@@ -2297,6 +1869,8 @@ class NudgeAccessibilityService : AccessibilityService() {
      * one somewhere else -- and the third one did arrive, right here.
      */
     private fun applyForegroundSignal(signal: ForegroundSignal) {
+        // First: an off-main window read in flight is superseded by this signal (K021).
+        foregroundGeneration.onSignal(signal)
         // The fallback half of the first-unlock anchor: observe it before anything can return
         // early. It writes only when `shouldStamp` says the anchor is missing or stale; the
         // decision path below is untouched.
@@ -2424,92 +1998,6 @@ class NudgeAccessibilityService : AccessibilityService() {
     }
 
     /**
-     * Strict Mode Phase 2: if the user has landed on a protected Settings escape route (the Nudge
-     * accessibility-service toggle, or Nudge's App Info / Force-stop / Uninstall page), intercept
-     * with the unlock challenge. Reads the foreground node tree to harvest visible text, runs the
-     * pure [StrictModeEscapeGuard.shouldGuardSettingsScreen] matcher, and launches
-     * [StrictModeGuardActivity] on a match.
-     *
-     * Safety: Strict Mode OFF or an active grace window short-circuits inside the matcher; the
-     * node read is wrapped so an exception can never crash the service or trap the user.
-     */
-    private fun maybeGuardSettingsEscape(packageName: String) {
-        // Cheap, non-blocking gates BEFORE touching the node tree (the expensive part). State is
-        // read from the cached flags so this hot path never blocks on DataStore.
-        // Nuke engages the same guard as Strict Mode: disabling the accessibility service or
-        // uninstalling is the one exit Nuke cannot otherwise see. Its unlock there costs the Nuke
-        // emergency code's length (see below), and the guard's own invariants are unchanged:
-        // cancel always goes home, the challenge is always solvable.
-        val nukeGuarding = nukeActiveCached
-        if (!strictModeEnabledCached && !nukeGuarding) return
-        val escapeManager = entryPoint.strictModeEscapeManager()
-        if (escapeManager.isWithinGrace()) return
-        // The guard overlay is itself a Nudge activity; don't re-guard while it's up.
-        if (StrictModeGuardActivity.isActive) return
-
-        val now = System.currentTimeMillis()
-        if ((now - lastStrictGuardLaunchTime) < DEBOUNCE_MS) return
-
-        val windowText = harvestWindowText()
-        if (windowText.isEmpty()) return
-
-        val shouldGuard = StrictModeEscapeGuard.shouldGuardSettingsScreen(
-            foregroundPkg = packageName,
-            windowText = windowText,
-            appLabel = ownAppLabel,
-            strictEnabled = true,
-            withinGrace = false
-        )
-        if (!shouldGuard) return
-
-        lastStrictGuardLaunchTime = now
-        log.i("strict mode: guarding settings escape screen package=$packageName")
-
-        val intent = Intent(applicationContext, StrictModeGuardActivity::class.java).apply {
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
-            // While Nuke is on, getting past this screen is a way out of Nuke, so it costs what
-            // ending Nuke without the key costs. Never LESS than the Strict Mode difficulty.
-            putExtra(
-                StrictModeGuardActivity.EXTRA_CHALLENGE_LENGTH,
-                if (nukeGuarding) {
-                    maxOf(NukeEmergencyCode.LENGTH, strictModeChallengeLengthCached)
-                } else {
-                    strictModeChallengeLengthCached
-                }
-            )
-            putExtra(StrictModeGuardActivity.EXTRA_NUKE, nukeGuarding)
-        }
-        applicationContext.startActivity(intent)
-    }
-
-    /**
-     * Concatenate the visible text + content descriptions of the foreground window's node tree into
-     * one lowercase-able blob for the escape matcher. Bounded traversal (≤ [MAX_NODES_SCANNED]) so a
-     * pathological tree can't stall the service. Returns "" on any failure (fail closed: no guard).
-     */
-    private fun harvestWindowText(): String {
-        val root = try { rootInActiveWindow } catch (_: Exception) { null } ?: return ""
-        val sb = StringBuilder()
-        var scanned = 0
-        val queue = ArrayDeque<AccessibilityNodeInfo>()
-        queue.add(root)
-        try {
-            while (queue.isNotEmpty() && scanned < MAX_NODES_SCANNED) {
-                val node = queue.removeFirst()
-                scanned++
-                node.text?.let { if (it.isNotBlank()) sb.append(it).append('\n') }
-                node.contentDescription?.let { if (it.isNotBlank()) sb.append(it).append('\n') }
-                for (i in 0 until node.childCount) {
-                    node.getChild(i)?.let { queue.add(it) }
-                }
-            }
-        } catch (_: Exception) {
-            return ""
-        }
-        return sb.toString()
-    }
-
-    /**
      * The GRANTS: the ways a user gets into an app its rules gate without meeting the block this
      * time -- the daily 2-minute pass, the auto-kick cooldown (which shows its own overlay instead
      * of the rule's) and a completed delay's passthrough. Returns true when one of them handled this
@@ -2612,6 +2100,8 @@ class NudgeAccessibilityService : AccessibilityService() {
     private fun evaluateForegroundPackage(packageName: String) {
         val now = System.currentTimeMillis()
         val passthrough = entryPoint.passthroughManager()
+        // Another app in front ends the feature or website being counted (#190).
+        surfaceTime.leaveUnlessIn(packageName)
 
         val grayscalePkg = grayscaleActiveForPackage
         if (grayscalePkg != null && grayscalePkg != packageName) {
@@ -2706,7 +2196,8 @@ class NudgeAccessibilityService : AccessibilityService() {
     }
 
     private suspend fun evaluateWebDomain(browserPackage: String) {
-        val rootNode = withContext(Dispatchers.Main) {
+        // Off the main thread: a synchronous binder call into system_server (K021).
+        val rootNode = withContext(Dispatchers.IO) {
             try { rootInActiveWindow } catch (_: Exception) { null }
         }
         val urlBarText = entryPoint.webDomainDetector().detectUrl(rootNode, browserPackage)
@@ -2735,7 +2226,7 @@ class NudgeAccessibilityService : AccessibilityService() {
             // everything that measures that visit used to sit AFTER this return, which is why a
             // blocked website tracked nothing at all once you were on it.
             WebDomainGate.Action.PASSTHROUGH -> {
-                onWebDomainForeground(browserPackage, extractedDomain)
+                webSessions.onWebDomainForeground(browserPackage, extractedDomain)
                 log.d(
                     "web domain: passthrough for already-blocked domain=$extractedDomain"
                 )
@@ -2745,7 +2236,7 @@ class NudgeAccessibilityService : AccessibilityService() {
             WebDomainGate.Action.EVALUATE -> passthrough.clearWebGrant()
         }
 
-        onWebDomainForeground(browserPackage, extractedDomain)
+        webSessions.onWebDomainForeground(browserPackage, extractedDomain)
 
         // The 2-minute daily pass is scoped to the app the user is IN -- the browser -- exactly as
         // the overlay grants it. Checked here for the same reason evaluateForegroundPackage checks
@@ -2819,46 +2310,6 @@ class NudgeAccessibilityService : AccessibilityService() {
     }
 
     /**
-     * Record that [domain] is the website in the foreground of [browserPackage], starting or
-     * continuing its session.
-     *
-     * This is the web equivalent of the `counterCache.hasEntry` / `onAppChanged` /
-     * `updateForegroundTimeTicker` block at the top of [evaluateForegroundPackage], and it is called
-     * from BOTH the passthrough branch and the evaluate branch of [evaluateWebDomain] for the reason
-     * that block sits above that function's own early returns: a user who has just completed a delay
-     * is exactly who a time-based auto-kick is for, and their minutes must keep accruing.
-     *
-     * A domain with no cache entry (no rule wants a clock on it) ends any running session, so the
-     * ticker only exists while it can do something.
-     */
-    private suspend fun onWebDomainForeground(browserPackage: String, domain: String?) {
-        val key = domain
-            ?.let { WebSessionKey.forDomain(it) }
-            ?.takeIf { counterCache.getEntry(it) != null }
-
-        if (key == null) {
-            endWebSession("not_a_tracked_domain")
-            return
-        }
-        // Cheap guard first: this runs on every debounced content change for the whole visit, and
-        // everything below it only has to happen when the domain actually changes.
-        if (key == activeWebSessionKey && webClock.isRunning) return
-
-        activeWebSessionKey = key
-        webSessionUsageProvider.browserPackage = browserPackage
-        // Same session semantics as an app: a short hop away and back CONTINUES the session (a
-        // detour must not refill a time budget), a real break restarts it.
-        //
-        // On Main because InteractionTracker holds plain (non-concurrent) maps and its other
-        // structural writer, `interactionHandler.onAppChanged`, always runs on the accessibility
-        // event thread. This function runs on the service's IO scope, so without the hop the two
-        // would interleave on `currentPackage` / `lastLeftAt` whenever a browser window event and a
-        // domain change land together — which is exactly when they both fire.
-        withContext(Dispatchers.Main) { entryPoint.interactionTracker().onAppChanged(key) }
-        startWebTimeTicker(key)
-    }
-
-    /**
      * After a web auto-kick, returning to the same site inside the cooldown gets the same DELAY
      * overlay the app-level cooldown gets. Keyed by DOMAIN, never by the browser package -- a
      * cooldown on `com.android.chrome` would lock every website the user has.
@@ -2917,52 +2368,15 @@ class NudgeAccessibilityService : AccessibilityService() {
     }
 
     /**
-     * Start (or keep) the 30s web foreground-time clock for [key].
-     *
-     * Idempotent per key for the same reason [updateForegroundTimeTicker] is: this is re-entered on
-     * every debounced content change while the user browses, and restarting the job each time would
-     * keep resetting the `delay` so the clock would never tick.
-     */
-    private fun startWebTimeTicker(key: String) {
-        webClock.start(key) { tickWebTime(it) }
-    }
-
-    /**
      * End the current web session: no domain is in front, so nothing should be on its clock.
      *
-     * Guarded for the same reason as [stopForegroundTimeTicker], and it was the same latent crash:
-     * [onDestroy] calls this, and `webClock.isRunning` is read even when `activeWebSessionKey` is
-     * already null, so a teardown before [onServiceConnected] would have thrown here too the moment
-     * the clock above it was fixed ([#57](https://github.com/astraedus/nudge/issues/57)).
+     * Guarded for the same reason as [stopForegroundTimeTicker]: [onDestroy] calls this, and a
+     * teardown before [onServiceConnected] has no [webSessions] yet
+     * ([#57](https://github.com/astraedus/nudge/issues/57)).
      */
     private fun endWebSession(reason: String) {
-        if (!::webClock.isInitialized || !::webSessionUsageProvider.isInitialized) return
-        if (activeWebSessionKey == null && !webClock.isRunning) return
-        activeWebSessionKey = null
-        webSessionUsageProvider.browserPackage = null
-        webClock.stop(reason)
-    }
-
-    /**
-     * One pass of the web foreground-time clock. Mirrors [tickForegroundTime]: re-check the master
-     * toggle and the emergency pass (a timer is not covered by the synchronous event gate), then
-     * feed the same [AutoKickTimeHandler] / [AutoKickExecutor] the app path uses.
-     */
-    private suspend fun tickWebTime(key: String) {
-        if (!globalEnabledCached) return
-        if (activeWebSessionKey != key) return
-        val browser = webSessionUsageProvider.browserPackage ?: return
-        if (entryPoint.emergencyPassManager().isPassActive(browser)) return
-
-        if (!autoKickWebTimeHandler.shouldKick(key)) return
-
-        withContext(Dispatchers.Main) {
-            autoKickExecutor.kick(key, reason = "web session time")
-        }
-        // The kick is only real if the site re-blocks on return: leaving the completed-delay pass
-        // in place would put the user straight back on the page they were just removed from.
-        entryPoint.passthroughManager().clearWebGrant()
-        endWebSession("auto_kicked")
+        if (!::webSessions.isInitialized) return
+        webSessions.end(reason)
     }
 
     /** Identifies a block that happened on a website rather than in an app. */
@@ -2995,6 +2409,7 @@ class NudgeAccessibilityService : AccessibilityService() {
         interactionHandler.onAppChanged(packageName)
         if (stopClocks) {
             stopForegroundTimeTicker(reason)
+            surfaceTime.leaveUnlessIn(packageName)
             // The web clock is separate precisely so a browser's own events don't tear it down —
             // a browser IS in front while a blocked site is open. Everything else (our own overlay,
             // another app) means the user is no longer looking at that site.
@@ -3026,6 +2441,7 @@ class NudgeAccessibilityService : AccessibilityService() {
         stopForegroundTimeTicker("globally_disabled")
         endWebSession("globally_disabled")
         try {
+            surfaceTime.stop()
             if (::interactionHandler.isInitialized) interactionHandler.hideCounter()
             if (::timeRemainingHandler.isInitialized) timeRemainingHandler.hide()
             // The cover is enforcement, so it goes with the rest of it: a globally-disabled Nudge
@@ -3033,7 +2449,7 @@ class NudgeAccessibilityService : AccessibilityService() {
             entryPoint.tabCoverOverlayManager().hide()
             // Same reasoning for the floating-window cover (issue #71). After a screen-off the
             // window may still be there; the next touch on it re-evaluates and re-covers it.
-            floatingCover.hide()
+            floatingWindows.cover.hide()
         } catch (e: Exception) {
             log.w("overlay hide-all failed", e)
         }
@@ -3166,7 +2582,7 @@ class NudgeAccessibilityService : AccessibilityService() {
         //
         // Cost is bounded to the ~250ms between our click and the menu appearing, once per home-feed
         // arrival, and only while an attempt is actually in flight.
-        if (followingSteer.isMenuPending) completePendingSteer(packageName)
+        if (followingSteer.isMenuPending) hostSurfaces.completePendingSteer(packageName)
 
         if (packageName !in InAppDetector.SUPPORTED_PACKAGES) {
             // Issue #7: a re-entry the OS delivers WITHOUT a TYPE_WINDOW_STATE_CHANGED (recents
@@ -3225,7 +2641,7 @@ class NudgeAccessibilityService : AccessibilityService() {
         // node-tree questions about the same instant, the read is the expensive part on this path
         // (a device capture measured ~26k content-change events in a few minutes of Instagram use),
         // and asking them here means they inherit the same debounce the detector already pays for.
-        maintainHostSurfaces(packageName, rootNode)
+        hostSurfaces.maintain(packageName, rootNode)
 
         val feature = entryPoint.inAppDetector().detectFeature(packageName, rootNode)
 
@@ -3242,6 +2658,9 @@ class NudgeAccessibilityService : AccessibilityService() {
         // cannot recognise (`docs/BACKLOG.md`: "counter doesn't increment on YouTube swipes"). This
         // reuses the tree read that was already happening here rather than adding one.
         interactionHandler.noteDetectedFeature(packageName, feature)
+        // The surface a daily limit may count (#190), told even when null: leaving Reels for the
+        // Home feed must stop Reels' time.
+        observeSurface(feature?.let { SurfaceKey.feature(it.key, packageName) }, packageName)
         if (feature == null) return
 
         val passthrough = entryPoint.passthroughManager()
@@ -3262,267 +2681,6 @@ class NudgeAccessibilityService : AccessibilityService() {
             // same block the foreground path is launching for this tap.
             handleDecision(decision, packageName)
         }
-    }
-
-    /**
-     * Maintain the two IN-HOST-APP surfaces for [packageName]: the Reels tab cover (Tab Vanish) and
-     * the Following steer. Called from [detectAndEvaluateFeature] with the tree read it already did.
-     *
-     * ## Everything the node tree is asked is asked HERE, synchronously, before anything suspends
-     *
-     * Both features need a database read (the block decision, the per-rule steer toggle) and an
-     * [AccessibilityNodeInfo] is only valid while its window is. So this function converts the tree
-     * into PURE VALUES on the event thread -- a classified [HostSurface], a boolean, a
-     * [TabCoverPlacement] -- and everything past the `launch` reasons about those values. It is the
-     * same boundary `AccessibilityEventRecord` draws for the event pipeline, and for the same
-     * reason: what crosses a suspend point has to be data, not a handle.
-     *
-     * The one exception is the steer's tap, which needs a live node and therefore re-reads the tree
-     * on the main thread -- but only on the rare tick where a tap is actually due (once per arrival),
-     * never in the steady state.
-     */
-    private fun maintainHostSurfaces(packageName: String, rootNode: AccessibilityNodeInfo) {
-        val surfaces = PlatformSurfacesRegistry.forPackage(packageName) ?: return
-
-        val executor = entryPoint.followingSteerExecutor()
-        val surface = surfaces.classify(executor.observe(rootNode, surfaces))
-        val menuVisible = surfaces.followingSteer?.let { executor.isMenuVisible(rootNode, it) } ?: false
-
-        // The tab we would cover, if any is on screen at all. Absent inside the reel player, a
-        // story, a DM thread and the Following screen -- all of which drop the nav bar entirely.
-        val vanishable = surfaces.vanishableTabs.entries.firstNotNullOfOrNull { (feature, locator) ->
-            HostNodeFinder.findPlacement(rootNode, locator)?.let { feature to it }
-        }
-
-        serviceScope.launch {
-            if (!entryPoint.nudgePreferences().isGlobalEnabled.first()) return@launch
-            maintainTabCover(packageName, surfaces, vanishable)
-            maintainFollowingSteer(packageName, surfaces, surface, menuVisible)
-        }
-    }
-
-    /**
-     * Draw, move or drop the cover over [packageName]'s vanishable tab.
-     *
-     * The cover is wanted only where the decision for that FEATURE is a hard block and the deciding
-     * rule opted in -- which is what makes Anti's headline behaviour fall out of the existing rule
-     * model rather than needing a mechanism of its own: a `NONE` + daily-limit rule evaluates to
-     * `HARD_BLOCK` the moment the budget is spent, so the tab goes on its own, on the same tick the
-     * limit is crossed, with nothing here that knows what a daily limit is.
-     *
-     * DELAY / HOLD / BREATHING deliberately do not qualify. Those modes are friction with a choice
-     * at the end of it, and the tab has to stay tappable to reach the interstitial -- covering it
-     * would remove the choice the mode exists to offer.
-     */
-    private suspend fun maintainTabCover(
-        packageName: String,
-        surfaces: PlatformSurfaces,
-        vanishable: Pair<String, TabCoverPlacement>?
-    ) {
-        val cover = entryPoint.tabCoverOverlayManager()
-
-        val requested = vanishable != null && run {
-            val decision = entryPoint.evaluateBlockUseCase().invoke(
-                packageName = packageName,
-                detectedFeature = vanishable.first
-            )
-            decision is BlockDecision.Block &&
-                decision.mode == BlockMode.HARD_BLOCK &&
-                decision.tabVanish
-        }
-
-        val effect = tabCoverDecider.decide(
-            vanishRequested = requested,
-            bounds = vanishable?.second,
-            shown = cover.shownPlacement()
-        )
-        if (effect is TabCoverEffect.None) return
-
-        cover.apply(
-            packageName = packageName,
-            effect = effect,
-            color = surfaces.navBarColor(isNightMode()),
-            label = coverLabel(vanishable?.first)
-        )
-    }
-
-    /**
-     * Steer [packageName]'s home feed to its Following feed, at most once per arrival.
-     *
-     * The decision is [FollowingSteer]'s; this function only supplies the observation and performs
-     * whatever it asks for. When the per-rule toggle is off the state machine is RESET rather than
-     * simply skipped, so switching the toggle on mid-session starts from a clean arrival instead of
-     * inheriting an "already steered" that was recorded while the feature was inert.
-     */
-    private suspend fun maintainFollowingSteer(
-        packageName: String,
-        surfaces: PlatformSurfaces,
-        surface: HostSurface,
-        menuVisible: Boolean
-    ) {
-        val recipe = surfaces.followingSteer ?: return
-
-        if (!entryPoint.evaluateBlockUseCase().isFollowingSteerEnabled(packageName)) {
-            followingSteer.reset()
-            return
-        }
-
-        val action = followingSteer.onObservation(
-            surface = surface,
-            inHostApp = true,
-            menuVisible = menuVisible,
-            // Monotonic, for the reason `sittingClock` is: this measures "how long have we been
-            // waiting for the menu", and an epoch clock can jump backwards mid-wait.
-            nowMs = android.os.SystemClock.elapsedRealtime()
-        )
-        if (action is SteerAction.None) return
-
-        withContext(Dispatchers.Main) { performSteerAction(action, recipe, packageName) }
-    }
-
-    /**
-     * Resolve a steer attempt that is ALREADY in flight, off the debounced feature path.
-     *
-     * Asks only "is the menu up", which is the one thing a caller here can actually vouch for, and
-     * lets [FollowingSteer.resolvePending] decide. Main thread, no suspend, no database read: the
-     * toggle was already checked when the attempt was started, and re-reading it here would put a
-     * Room query on the burst of content changes the opening menu produces.
-     */
-    private fun completePendingSteer(packageName: String) {
-        val surfaces = PlatformSurfacesRegistry.forPackage(packageName) ?: return
-        val recipe = surfaces.followingSteer ?: return
-
-        val menuRoot = findMenuRoot(recipe)
-        val action = followingSteer.resolvePending(
-            menuVisible = menuRoot != null,
-            nowMs = android.os.SystemClock.elapsedRealtime()
-        )
-        if (action is SteerAction.None) return
-        performSteerAction(action, recipe, packageName, menuRoot)
-    }
-
-    /**
-     * The root of whichever window currently holds the dropdown, or null when it is not up.
-     *
-     * Checks the active window first and then every other window, because a dropdown is a POPUP and
-     * we cannot assume which window `rootInActiveWindow` will hand back while one is open -- the
-     * recorded device dump of that moment contains the popup alone, with none of the activity's own
-     * chrome. Searching one window would make this feature depend on an ordering nobody controls.
-     * `flagRetrieveInteractiveWindows` is already set in the service config, so the list is available.
-     *
-     * Only ever called while an attempt is pending, so the per-window `root` binder reads are paid
-     * for a few hundred milliseconds once per home-feed arrival, not on the hot path.
-     */
-    private fun findMenuRoot(recipe: SteerRecipe): AccessibilityNodeInfo? {
-        val executor = entryPoint.followingSteerExecutor()
-        try {
-            rootInActiveWindow?.let { if (executor.isMenuVisible(it, recipe)) return it }
-        } catch (_: Exception) {
-            // fall through to the full window sweep
-        }
-        return try {
-            windows.orEmpty().firstNotNullOfOrNull { window ->
-                val root = try { window.root } catch (_: Exception) { null }
-                root?.takeIf { executor.isMenuVisible(it, recipe) }
-            }
-        } catch (_: Exception) {
-            null
-        }
-    }
-
-    /**
-     * Perform one steer action on the main thread, and mark it as OURS so the interaction counter
-     * does not attribute our click to the user.
-     */
-    private fun performSteerAction(
-        action: SteerAction,
-        recipe: SteerRecipe,
-        packageName: String,
-        knownMenuRoot: AccessibilityNodeInfo? = null
-    ) {
-        if (action is SteerAction.CloseMenu) {
-            // We opened this dropdown and could not finish; leaving it hanging over the user's feed
-            // is a half-performed interaction in someone else's app, which is worse than not acting.
-            //
-            // BUT THE BACK PRESS IS GUARDED, and this is the important half. `CloseMenu` is emitted
-            // on TIMEOUT, i.e. precisely when we could NOT see the menu -- which covers two very
-            // different situations: the menu is open and we failed to find it, or the user already
-            // dismissed it themselves. Pressing back blindly is only correct in the first. In the
-            // second it is a back navigation the user did not ask for, inside their app, possibly
-            // out of the feed or out of Instagram entirely. So we look ONE more time, across every
-            // window, and press back only with the menu actually in front of us. No evidence, no
-            // action: the same fail-toward-doing-nothing this whole feature is built on.
-            val stillOpen = findMenuRoot(recipe) != null
-            if (!stillOpen) {
-                log.i(
-                    "following steer gave up, menu already gone package=$packageName"
-                )
-                return
-            }
-            val dismissed = try {
-                performGlobalAction(GLOBAL_ACTION_BACK)
-            } catch (e: Exception) {
-                log.w("following steer menu dismiss failed", e)
-                false
-            }
-            log.i(
-                "following steer gave up and closed the menu dismissed=$dismissed package=$packageName"
-            )
-            return
-        }
-
-        val root = knownMenuRoot
-            ?: try { rootInActiveWindow } catch (_: Exception) { null }
-        if (root == null) {
-            log.d("following steer skipped action=$action reason=no_root")
-            return
-        }
-
-        // BEFORE the click, not after: the accessibility event our own click produces can be
-        // delivered before `execute` returns.
-        syntheticClicks.onDispatch(android.os.SystemClock.elapsedRealtime())
-        val performed = entryPoint.followingSteerExecutor().execute(root, recipe, action)
-
-        // `i`, not `d`, and this is the one line in the feature that earns it: this is Nudge
-        // performing a CLICK inside somebody else's app. Debug logging is off by default, so a
-        // `d` here would make the only action this app takes in another app invisible in every
-        // field report -- the failure this repo has paid for twice ("a surface you cannot
-        // observe cannot be debugged"). At most two lines per home-feed arrival, so it cannot
-        // flood. `performed=false` is the interesting half: the node was absent and the steer
-        // silently did nothing, which is the designed failure and otherwise looks identical to
-        // never having run.
-        log.i(
-            "following steer action=$action performed=$performed package=$packageName"
-        )
-    }
-
-    /**
-     * Whether the device is in dark mode, which is what the host app's nav-bar colour follows.
-     *
-     * Read per call rather than cached: the user can flip the system theme (or cross a scheduled
-     * light/dark boundary) while sitting in the app, and a cached white rectangle on a black nav bar
-     * is the single most visible way this feature can look broken.
-     */
-    private fun isNightMode(): Boolean =
-        (resources.configuration.uiMode and android.content.res.Configuration.UI_MODE_NIGHT_MASK) ==
-            android.content.res.Configuration.UI_MODE_NIGHT_YES
-
-    /**
-     * What TalkBack says about the covered tab.
-     *
-     * DERIVED from the feature enum rather than written out: this app's own accessibility service
-     * is what puts a blank region over somebody's navigation bar, so leaving it unlabelled would be
-     * the wrong end of that -- and a hand-typed "Reels" here would be a second name for a thing that
-     * already has one (`docs/TESTING.md`, fixture honesty).
-     */
-    private fun coverLabel(featureKey: String?): String {
-        val feature = InAppDetector.Feature.entries.firstOrNull { it.key == featureKey }
-        val localized = withAppLocale()
-        return localized.getString(
-            R.string.service_cover_label,
-            feature?.displayName ?: localized.getString(R.string.service_cover_this_tab),
-            ownAppLabel
-        )
     }
 
     /**
@@ -3553,9 +2711,9 @@ class NudgeAccessibilityService : AccessibilityService() {
         // on screen" answered twice, on the one entry point where the two answers could disagree.
         val signal = eventClassifier.classifyVerifiedContentChangeAsSwitch(
             record = record,
-            currentImePackage = currentImePackage,
-            launcherPackages = launcherPackagesCached,
-            pipOnlyPackages = pipOnlyPackagesCached
+            currentImePackage = devicePackages.currentImePackage,
+            launcherPackages = devicePackages.launcherPackages,
+            pipOnlyPackages = pip.pipOnlyPackages
         )
         // The two signals that make a claim about what is in front, and no others. Home joins
         // AppWindow here for issue #58: the launcher sometimes arrives as a content change and
@@ -3596,9 +2754,36 @@ class NudgeAccessibilityService : AccessibilityService() {
      * verified", which callers must treat as "do not act" — never as a match.
      */
     private fun activeWindowPackageOrNull(): String? = try {
-        rootInActiveWindow?.packageName?.toString()
+        activeWindowRead()
     } catch (_: Exception) {
         null
+    }
+
+    /**
+     * THE read behind [activeWindowPackageOrNull]: which package owns the active window. A
+     * synchronous binder call into system_server (`AccessibilityInteractionClient` waits up to 5 s
+     * for the answer), so whichever thread makes it is parked until system_server replies.
+     *
+     * A field rather than a method body only so the debug `window-read-stall` seam
+     * (`src/debug/.../WindowReadStallDebugReceiver.kt`, `scripts/emulator-smoke.sh
+     * SMOKE_CASE=window-read-stall`) can make it as slow as a busy system_server by reflection
+     * (K021: Play ANR e54cdce48146, the main thread parked here right after a boot). Nothing in
+     * `src/main` reassigns it; `WindowReadStallSeamScopeContractTest` pins the name.
+     */
+    @Volatile
+    private var activeWindowRead: () -> String? = { rootInActiveWindow?.packageName?.toString() }
+
+    /** Window events that could have moved the foreground; see [OffMainForegroundRead]. */
+    private val foregroundGeneration = ForegroundGeneration()
+
+    /** The non-event re-evaluators' window read: off the main thread, acted on on it (K021). */
+    private val offMainForegroundRead by lazy {
+        OffMainForegroundRead(
+            readDispatcher = Dispatchers.IO,
+            mainDispatcher = Dispatchers.Main,
+            generation = foregroundGeneration,
+            read = ::activeWindowPackageOrNull
+        )
     }
 
     /**
@@ -3640,7 +2825,7 @@ class NudgeAccessibilityService : AccessibilityService() {
         // block for it is a cover over its window. Asked here, at the one launch site, so every
         // kind of block (rule, cooldown, daily limit, web) gets it. Ahead of the gate on purpose:
         // the cover must go up even when the gate refuses a duplicate launch.
-        if (coverIfFloating(targetPackage) && isOverlayActive) {
+        if (floatingWindows.coverIfFloating(targetPackage) && isOverlayActive) {
             // The overlay is already on screen underneath. Relaunching it would only re-deliver it
             // (the visible "refresh" in the report) and claim a confrontation nobody walked into.
             log.i(
@@ -3841,6 +3026,9 @@ class NudgeAccessibilityService : AccessibilityService() {
                     decision.dailyLimitMinutes?.let {
                         putExtra(BlockOverlayActivity.EXTRA_DAILY_LIMIT_MINUTES, it)
                     }
+                    if (decision.dailyLimitSurfaceOnly) {
+                        putExtra(BlockOverlayActivity.EXTRA_DAILY_LIMIT_SURFACE_ONLY, true)
+                    }
                     decision.until?.let { putExtra(BlockOverlayActivity.EXTRA_UNTIL, it) }
                     // When the block ends by the clock (#170): the screen closes itself then.
                     decision.endsAt?.let { putExtra(BlockOverlayActivity.EXTRA_ENDS_AT, it) }
@@ -3908,7 +3096,7 @@ class NudgeAccessibilityService : AccessibilityService() {
             is BlockDecision.Allow -> {
                 // The rules no longer block it (a rule turned off, a schedule ended): a cover left
                 // over its floating window would be a block nothing asked for (issue #71).
-                floatingCover.hideIfCovering(web?.browserPackage ?: packageName)
+                floatingWindows.cover.hideIfCovering(web?.browserPackage ?: packageName)
                 entryPoint.usageRepository().logEvent(
                     UsageEvent(packageName = packageName)
                 )
@@ -3943,15 +3131,56 @@ class NudgeAccessibilityService : AccessibilityService() {
      * the clock: when the evidence has gone stale, do nothing.
      */
     private suspend fun enforceExhaustedBudget(packageName: String) {
-        val decision = entryPoint.evaluateBlockUseCase().invoke(packageName)
+        // A BROWSER IS RE-DERIVED THE WAY ITS ENTRY PATH DERIVES IT (#192). Its own rule is
+        // websites-only there, so evaluating it here as an app hard-blocked the whole browser on
+        // any site once the limit ran out. `evaluateSpentBudget` routes a browser like
+        // [evaluateBrowser] (a group or All apps rule as an app, then the site on screen) and
+        // every other package through `invoke`, exactly as before.
+        val browser = entryPoint.webDomainDetector().isBrowser(packageName)
+        val urlBarText = if (browser) currentUrlBarText(packageName) else null
+        val spent = entryPoint.evaluateBlockUseCase().evaluateSpentBudget(
+            packageName,
+            browser = browser,
+            urlBarText = urlBarText,
+            // A limit narrowed to a feature blocks that feature (#190), so the engine is told
+            // which one is on screen.
+            detectedFeature = if (browser) null else featureOnScreen(packageName)
+        )
+        val decision = spent.decision
         if (decision !is BlockDecision.Block || decision.mode != BlockMode.HARD_BLOCK) {
             log.i(
                 "daily limit NOT enforced package=$packageName " +
-                    "reason=rules_disagree decision=$decision"
+                    "reason=rules_disagree site=${spent.webDomain} decision=$decision"
             )
             return
         }
-        handleDecision(decision, packageName)
+        // Only now, as the block goes up: a completed delay/hold/breathing grant suppresses the
+        // EVENT path, so it must not outlive the budget or the user walks straight back in. It used
+        // to be cleared on every tick, before anything was decided, which on a browser revoked a
+        // finished website delay every 30 seconds on a page no spent budget blocks.
+        entryPoint.passthroughManager().clear()
+        val site = spent.webDomain
+        if (site == null) {
+            // The browser itself is blocked (a group's limit), so a web session's clock must not
+            // keep running behind the overlay; same as [evaluateBrowser]'s app block.
+            if (browser) endWebSession("browser_blocked_as_app")
+            handleDecision(decision, packageName)
+        } else {
+            handleDecision(
+                decision = decision,
+                packageName = spent.trackingPackage ?: packageName,
+                web = WebBlockContext(packageName, site)
+            )
+        }
+    }
+
+    /** The URL bar text of [browserPackage] on screen now, null when it cannot be read. */
+    private suspend fun currentUrlBarText(browserPackage: String): String? {
+        // Off the main thread: a synchronous binder call into system_server (K021).
+        val rootNode = withContext(Dispatchers.IO) {
+            try { rootInActiveWindow } catch (_: Exception) { null }
+        }
+        return entryPoint.webDomainDetector().detectUrl(rootNode, browserPackage)
     }
 
     /**
@@ -4030,6 +3259,9 @@ class NudgeAccessibilityService : AccessibilityService() {
         // The daily pass promises uninterrupted minutes; it overrides the time trigger exactly as
         // it already overrides rule evaluation and the auto-kick cooldown.
         if (entryPoint.emergencyPassManager().isPassActive(packageName)) return
+
+        // Still in front: the feature being counted, if any, still is too (#190).
+        surfaceTime.confirm(packageName)
 
         when (val verdict = autoKickTimeHandler.tick(packageName)) {
             AutoKickTimeHandler.Verdict.Kick -> {
@@ -4123,29 +3355,18 @@ class NudgeAccessibilityService : AccessibilityService() {
         teardown.step("connection_signal") { AccessibilityConnectionSignal.onConnectionChanged() }
         teardown.step("stop_foreground_clock") { stopForegroundTimeTicker("service_destroyed") }
         teardown.step("end_web_session") { endWebSession("service_destroyed") }
+        // Writes what was counted; at worst the last batch is lost, which only gives time back.
+        teardown.step("stop_surface_time") { surfaceTime.stop() }
         // The observer and receiver may never have registered (registration failed, or the connect
         // never happened) — unregistering an unregistered one throws, and is nothing to report.
-        teardown.step("unregister_ime_observer") {
-            contentResolver.unregisterContentObserver(imeSettingObserver)
-        }
+        teardown.step("unregister_ime_observer") { devicePackages.stopObservingKeyboardSettings() }
         teardown.step("unregister_screen_off_receiver") { unregisterReceiver(screenOffReceiver) }
         teardown.step("unregister_unlock_receiver") { unregisterReceiver(unlockReceiver) }
         teardown.step("unregister_shutdown_receiver") { unregisterReceiver(shutdownReceiver) }
         teardown.step("unregister_time_change_receiver") { unregisterReceiver(timeChangeReceiver) }
         teardown.step("cancel_schedule_boundary_watch") { boundaryWatch.cancel() }
-        teardown.step("phone_nudge_stop") {
-            phoneNudgeHandler.removeCallbacks(phoneNudgeRunnable)
-            phoneNudge.reset()
-        }
-        teardown.step("unregister_camera_callback") {
-            try {
-                (getSystemService(android.content.Context.CAMERA_SERVICE) as
-                    android.hardware.camera2.CameraManager).unregisterAvailabilityCallback(
-                    cameraAvailabilityCallback
-                )
-            } catch (_: Exception) {
-            }
-        }
+        teardown.step("phone_nudge_stop") { phoneNudge.stop() }
+        teardown.step("unregister_camera_callback") { phoneNudge.unregisterCameraCallback() }
         teardown.step("clear_sitting_reaction") { entryPoint.passthroughManager().setSittingReaction(null) }
         teardown.step("clear_hand_back_reaction") { entryPoint.passthroughManager().setHandBackReaction(null) }
         teardown.step("clear_counter_overlay") { entryPoint.counterOverlayManager().clearServiceContext() }
@@ -4153,13 +3374,11 @@ class NudgeAccessibilityService : AccessibilityService() {
             entryPoint.timeRemainingOverlayManager().clearServiceContext()
         }
         teardown.step("clear_tab_cover_overlay") { entryPoint.tabCoverOverlayManager().clearServiceContext() }
-        teardown.step("clear_floating_cover") { floatingCover.clearServiceContext() }
+        teardown.step("clear_floating_cover") { floatingWindows.cover.clearServiceContext() }
         // A trailing WINDOWS_CHANGED read may still be queued; it must not run against a dead service.
         teardown.step("cancel_window_reads") {
             windowReadHandler.removeCallbacksAndMessages(null)
-            trailingWindowReadPosted = false
-            pendingFloatingTarget = null
-            floatingSettle.reset()
+            floatingWindows.reset()
         }
         teardown.step("clear_passthrough_instance") { passthroughManagerInstance = null }
         teardown.step("disable_grayscale") {

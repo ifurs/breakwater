@@ -30,6 +30,7 @@ import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.InvertColors
 import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.Layers
+import androidx.compose.material.icons.outlined.LocalCafe
 import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.QueryStats
 import androidx.compose.material.icons.outlined.Restore
@@ -595,10 +596,16 @@ fun SettingsScreen(
                 supportingContent = { Text(stringResource(R.string.settings_source_desc)) },
                 leadingContent = { Icon(Icons.Outlined.Code, contentDescription = null) },
                 modifier = Modifier.clickable {
-                    context.startActivity(
-                        Intent(Intent.ACTION_VIEW, Uri.parse("https://github.com/astraedus/nudge"))
-                    )
+                    openExternalLink(context, "https://github.com/astraedus/nudge")
                 }
+            )
+
+            // A voluntary tip, the same Ko-fi link SoulSync carries. Unlocks nothing.
+            ListItem(
+                headlineContent = { Text(stringResource(R.string.settings_support_title)) },
+                supportingContent = { Text(stringResource(R.string.settings_support_desc)) },
+                leadingContent = { Icon(Icons.Outlined.LocalCafe, contentDescription = null) },
+                modifier = Modifier.clickable { openExternalLink(context, SupportLink.KOFI_URL) }
             )
 
             ListItem(

@@ -1,5 +1,7 @@
 package com.astraedus.nudge.ui.overlay
 
+import com.astraedus.nudge.domain.text.UiText
+import com.astraedus.nudge.ui.text.asString
 import androidx.compose.ui.res.stringResource
 import com.astraedus.nudge.R
 import androidx.compose.foundation.rememberScrollState
@@ -33,6 +35,7 @@ fun HardBlockContent(
     appLabel: String? = null,
     dailyTimeRemainingMs: Long? = null,
     dailyLimitMinutes: Int? = null,
+    dailyLimitSurface: String? = null,
     messagePool: List<String> = NudgeMessages.hardBlockMessages(),
     canUseEmergencyPass: Boolean = false,
     emergencyLocked: Boolean = false,
@@ -79,7 +82,7 @@ fun HardBlockContent(
             if (dailyTimeRemainingMs != null && dailyTimeRemainingMs <= 0L && dailyLimitMinutes != null) {
                 Spacer(modifier = Modifier.height(4.dp))
                 Text(
-                    text = stringResource(R.string.overlay_daily_limit_reached),
+                    text = OverlayBlockInfo.limitReachedText(dailyLimitSurface).asString(),
                     style = MaterialTheme.typography.titleMedium,
                     color = MaterialTheme.colorScheme.error
                 )

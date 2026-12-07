@@ -24,6 +24,53 @@ class NukeTimerCopyTest {
         assertEquals("2 h", NukeTimerCopy.timeLeft(120 * minute).en())
     }
 
+    /** #198: a long lock reads in hours, and in days past 24 hours, rounded up to the hour. */
+    @Test
+    fun `time left for a long lock reads in hours, then days`() {
+        val hour = 60 * minute
+        val day = 24 * hour
+        assertEquals("11 h 40 min", NukeTimerCopy.timeLeft(11 * hour + 40 * minute).en())
+        assertEquals("16 h", NukeTimerCopy.timeLeft(16 * hour).en())
+        assertEquals("24 h", NukeTimerCopy.timeLeft(day).en())
+        assertEquals("rounds up to the hour past a day", "1 day 1 h", NukeTimerCopy.timeLeft(day + 1).en())
+        assertEquals("1 day 1 h", NukeTimerCopy.timeLeft(day + hour).en())
+        assertEquals("2 days", NukeTimerCopy.timeLeft(2 * day).en())
+        assertEquals("2 days 3 h", NukeTimerCopy.timeLeft(2 * day + 2 * hour + 40 * minute).en())
+        assertEquals("never says 3 days while a minute is left over", "3 days", NukeTimerCopy.timeLeft(2 * day + 23 * hour + 1).en())
+        assertEquals("7 days", NukeTimerCopy.timeLeft(7 * day).en())
+    }
+
+    @Test
+    fun `the status line and the refusal read in days for a long lock`() {
+        val hour = 60 * minute
+        val day = 24 * hour
+        assertEquals("Code locked \u00b7 11 h 40 min left", NukeTimerCopy.statusLine(11 * hour + 40 * minute)!!.en())
+        assertEquals("Code locked \u00b7 2 days 3 h left", NukeTimerCopy.statusLine(2 * day + 3 * hour)!!.en())
+        assertEquals("Your code is locked for 1 day 3 h more. Scan again after that.", NukeTimerCopy.refusal(day + 3 * hour).en())
+        assertEquals("Your code is locked for 2 more days. Scan again after that.", NukeTimerCopy.refusal(2 * day).en())
+        assertEquals("Your code is locked for 7 more days. Scan again after that.", NukeTimerCopy.refusal(7 * day).en())
+        assertEquals("Your code is locked for 24 more hours. Scan again after that.", NukeTimerCopy.refusal(day).en())
+        assertEquals("Your code is locked for 11 h 40 min more. Scan again after that.", NukeTimerCopy.refusal(11 * hour + 40 * minute).en())
+    }
+
+    @Test
+    fun `a custom choice has its own exact label`() {
+        val labels = mapOf(
+            NukeTimer.MIN_CHOICE_MINUTES to "1 min",
+            17 to "17 min",
+            90 to "1 h 30 min",
+            12 * 60 to "12 hours",
+            16 * 60 to "16 hours",
+            24 * 60 to "24 hours",
+            24 * 60 + 5 to "1 day 5 min",
+            36 * 60 to "1 day 12 h",
+            25 * 60 + 5 to "1 day 1 h 5 min",
+            2 * 24 * 60 to "2 days",
+            NukeTimer.MAX_CHOICE_MINUTES to "7 days"
+        )
+        labels.forEach { (minutes, label) -> assertEquals("$minutes min", label, NukeTimerCopy.choiceLabel(minutes).en()) }
+    }
+
     @Test
     fun `the refusal says the code is locked, for how long, and what to do`() {
         assertEquals(
@@ -51,7 +98,11 @@ class NukeTimerCopyTest {
         val lines = listOf(
             NukeTimerCopy.PICKER_LABEL,
             NukeTimerCopy.refusal(15 * minute),
-            NukeTimerCopy.statusLine(15 * minute)!!
+            NukeTimerCopy.statusLine(15 * minute)!!,
+            NukeTimerCopy.CUSTOM_LABEL,
+            NukeCustomDuration.BOUND_TEXT,
+            NukeTimerCopy.statusLine(3 * 24 * 60 * minute)!!,
+            NukeTimerCopy.refusal(3 * 24 * 60 * minute)
         ) + NukeTimer.CHOICES_MINUTES.map(NukeTimerCopy::choiceLabel)
         lines.forEach { line -> assertFalse(line.en(), line.en().contains("timer", ignoreCase = true)) }
         assertEquals("Lock code for", NukeTimerCopy.PICKER_LABEL.en())
@@ -63,6 +114,19 @@ class NukeTimerCopyTest {
             listOf("None", "15 min", "30 min", "45 min", "1 hour", "2 hours"),
             NukeTimer.CHOICES_MINUTES.map { NukeTimerCopy.choiceLabel(it).en() }
         )
+    }
+
+    @Test
+    fun `Ukrainian counts days in the right plural form`() {
+        val hour = 60 * minute
+        val day = 24 * hour
+        assertEquals("2 дні 3 год", NukeTimerCopy.timeLeft(2 * day + 3 * hour).uk())
+        assertEquals("5 днів", NukeTimerCopy.timeLeft(5 * day).uk())
+        assertEquals("Код заблоковано · ще 3 дні", NukeTimerCopy.statusLine(3 * day)!!.uk())
+        assertEquals("Код заблоковано ще на 1 день 3 год. Скануйте ще раз, коли цей час мине.", NukeTimerCopy.refusal(day + 3 * hour).uk())
+        assertEquals("Код заблоковано ще на 7 днів. Скануйте ще раз, коли цей час мине.", NukeTimerCopy.refusal(7 * day).uk())
+        assertEquals("1 день 12 год", NukeTimerCopy.choiceLabel(36 * 60).uk())
+        assertEquals("До 7 днів", NukeCustomDuration.BOUND_TEXT.uk())
     }
 
     @Test

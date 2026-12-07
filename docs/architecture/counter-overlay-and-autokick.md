@@ -18,7 +18,7 @@ Covers the floating interaction counter, the time-remaining overlay, both auto-k
 ## Feature summary
 
 - **Floating interaction counter** — centered touch-through overlay (40sp counter, 16sp label, 13sp daily) showing reels/shorts scrolled or taps per session. Escalating colors: white (0-9), orange (10-19), deep orange (20-29), red with red background tint (30+). TYPE_ACCESSIBILITY_OVERLAY from service, no extra permission. Per-rule `showCounter` toggle (default ON for new rules).
-- **Time remaining overlay** — per-rule opt-in (`showTimeRemaining`). Displays "42m left" or "1h 12m left" below counter, color-coded: green (>50% remaining), orange (25-50%), red (<25%). Uses UsageStatsManager for actual foreground time. Requires daily limit to be set. **The readout and the enforcement of the limit behind it are two different questions** (`showTimeRemaining` decides the first, a limit existing at all decides the second) — see "Why a plain daily limit needed its own clock, v1.18.4".
+- **Time remaining overlay** — per-rule opt-in (`showTimeRemaining`). Displays "42m left" or "1h 12m left" below counter, color-coded: green (>50% remaining), orange (25-50%), red (<25%). A whole-app limit reads UsageStatsManager foreground time; a limit on features or websites reads the per-surface clock and says what it is for ("12m left today on Instagram Reels"), see "Daily limits count only what they target, #190". Requires daily limit to be set. **The readout and the enforcement of the limit behind it are two different questions** (`showTimeRemaining` decides the first, a limit existing at all decides the second) — see "Why a plain daily limit needed its own clock, v1.18.4".
 - **Auto-kick** — optional per-rule feature: sends user to home screen after N scrolls/taps in one session. Configurable threshold 5-100 (step 5, default 30). Session counter resets after kick. Stored as `autoKickAfter` on BlockRule. Requires the interaction counter (it is what feeds the count).
 - **Auto-kick by time (v1.10.0)** — the second trigger, per-rule `autoKickAfterMinutes` (null = off). Kicks after N minutes of foreground time in one session. Independent of the interaction trigger — both can be set, whichever fires first kicks — and independent of the interaction counter, because its whole point is PASSIVE use (autoplaying video produces zero tap/scroll events). See "Time-based auto-kick architecture".
 - **Auto-kick cooldown** — configurable per-rule, stored as `autoKickCooldownSeconds` on BlockRule. After auto-kick, returning to the app forces a DELAY overlay for the remaining cooldown. Session counter preserved during cooldown. **v1.10.0**: the 0-300s slider became a free-form MINUTES input (0-1440), so issue #6's "30 minutes on, 15 minutes off" is expressible. See "Duration inputs".
@@ -46,7 +46,7 @@ Covers the floating interaction counter, the time-remaining overlay, both auto-k
 - **`hasEntry` vs `isCounterEnabled` (v1.10.0)** — these are different questions and conflating them is a bug. `hasEntry` = "this package is tracked at all" (drives foreground/session bookkeeping); `isCounterEnabled` = `showCounter`, and is the ONLY thing that may draw or feed the interaction counter. Before the split, cache membership implied a counter, so a rule that only wanted a time-based kick (or only the time-remaining overlay) would have switched on a floating tap counter the user never asked for. Guarded by `InteractionHandlerTest."a package tracked only for a time-based kick gets no counter overlay"`. **v1.18.4 widened the question again**: a plain daily limit now puts a package in the cache too, so cache membership no longer implies the counter, the time-remaining overlay, OR an auto-kick — it implies only "something here needs the foreground clock". `CounterCacheEntry.configuresAutoKick` (`autoKickAfter != null || autoKickAfterMinutes != null`) is now the narrower, separate question "can anything here actually kick", and `NudgeAccessibilityService.hideUnwantedAwarenessOverlays` asks the entry directly what it wants rather than testing membership, for the same reason. See "Why a plain daily limit needed its own clock, v1.18.4".
 - Auto-kick: two triggers, ONE kick. `AutoKickExecutor.kick(pkg, reason)` is the single place the kick happens — arm cooldown, go home, `resetSession`, hide the counter — so the interaction trigger (`InteractionHandler`) and the time trigger (`AutoKickTimeHandler`) can never drift in what they do to the user. It takes a `goHome` lambda rather than building the Intent itself, which keeps the policy JVM-testable and lets the service prefer `requestGoHome()` (accessibility `GLOBAL_ACTION_HOME`) over a HOME intent, as `EmergencyPassManager` already does.
 - Auto-kick cooldown: configurable per-rule (default 60s). After auto-kick, re-opening the app shows a DELAY overlay for the remaining cooldown. Session counter NOT reset during cooldown.
-- Time remaining overlay: optional per-rule (`showTimeRemaining`). Uses UsageStatsManager to get actual foreground time, displays remaining daily limit as color-coded overlay line.
+- Time remaining overlay: optional per-rule (`showTimeRemaining`). Reads the same time the limit counts (UsageStatsManager for a whole-app limit, the per-surface clock otherwise, #190), displays remaining daily limit as color-coded overlay line.
 
 ## Time-based auto-kick + the foreground-time clock — v1.10.0 (fixes #6)
 
@@ -206,7 +206,10 @@ cleared, the other gates the daily-usage read and the zero-remaining block, unco
 completed delay/hold/breathing passthrough grant is cleared **before** the block launches — the grant
 only suppresses the event-driven evaluation path (`shouldSkipForegroundEvaluation`), and nothing on
 the tick path consulted it, so without this a user would meet the block here and then walk straight
-back into the app on the next event.
+back into the app on the next event. **Since #192 the clear lives in `enforceExhaustedBudget`, after
+the HARD_BLOCK is confirmed and before `handleDecision`**, not in the tick: a spent budget does not
+always block what is on screen (below), and clearing on every tick revoked a finished website delay
+every 30 seconds on a page nothing blocked.
 
 **The clock REPORTS, it does not enforce — and that is what fixed the missing row.** The daily-limit
 `HARD_BLOCK` used to log no `UsageEvent` at all (the overlay-launch-paths gap in `docs/BACKLOG.md`),
@@ -224,6 +227,17 @@ thing that drifts. `TimeRemainingHandler`'s callback now hands the FACT back and
   enabled flag and the usage total, all current. (It reads the budget from the same
   `UsageRepository.getDailyForegroundTimeMs` the trigger does, so the two can only disagree about the
   LIMIT, never about the minutes.)
+- **A browser is re-derived the way its entry path derives it (#192).** A rule set directly on a
+  browser is websites-only at entry (`web-domain-blocking.md`, "Browsers in a group"). The clock used
+  to call `invoke(browser)` with every rule, so a spent limit on Chrome's own rule took the
+  `time_budget_exceeded` branch as an APP and hard-blocked all of Chrome on any site, again on every
+  reopen. `EvaluateBlockUseCase.evaluateSpentBudget(pkg, browser, urlBarText)` now routes a
+  non-nuked browser like `evaluateBrowser`: a group or All apps rule covering it whole is evaluated
+  as an app (`excludeDirectRules`) and blocks the browser only on a HARD_BLOCK; otherwise the URL on
+  screen goes through `evaluateWebDomain`, so only the rule's own sites are blocked, as website
+  blocks. An unreadable URL blocks nothing. Apps and a nuked browser get `invoke` as before. Tests:
+  `EvaluateSpentBudgetTest` (L3, 5 of its 10 cases fail with the old `invoke` call),
+  `SpentBudgetBrowserContractTest` (the call and the clear's position).
 - **It may only ESCALATE to a HARD_BLOCK.** If the re-evaluation comes back DELAY/HOLD/BREATHING —
   i.e. the budget is not actually spent — it does nothing and says so
   (`daily limit NOT enforced … reason=rules_disagree`). Putting a countdown in front of someone who is
@@ -292,14 +306,15 @@ made it matter.
 so the block lands within one `FOREGROUND_TICK_MS` (30s) of the budget crossing zero — the same
 overshoot the time-based auto-kick documents above, and cheaper than a tighter poll on a 3GB Pixel 3.
 The rule editor and the app-config screen now say "the block lands as soon as the budget runs out,
-even if you're still inside the app", which the pre-v1.18.4 behaviour did not support.
+even if you're still inside the app", which the pre-v1.18.4 behaviour did not support. (Since #190 the
+editor's wording is "This happens right away, even mid-use.", inside `dailyLimitInfo`.)
 
 **Tests, per layer.** L1: `CounterCacheRefresherMergeTest` (the gate predicate — a plain limit ticks,
 a limit ticks with or without the readout, the merge keeps it ticking, and the COUNTERFACTUAL that a
 rule with no limit / no overlay / no auto-kick still spins no timer, which is the battery half),
 `CooldownGateTest` and `CounterCacheRefresherMergeTest`'s `configuresAutoKick` rows,
 `TimeRemainingHandlerTest` (a plain limit is enforced with no readout drawn; no limit is never
-enforced; a completed delay grant cannot outlive the budget). L2/L3:
+enforced; the tick itself leaves the grant alone, #192). L2/L3:
 `InterventionCountReplayTest` — the tick path in the #36 row model: one row for a budget that runs out
 mid-session, one row across 40 clock-driven re-launches while `launches` climbs past 40, two rows for
 a genuine leave-and-return. Source level: `BlockOverlayLaunchContractTest` (the clock's callback
@@ -394,6 +409,59 @@ in the fixture, so only the group can give it a clock), measures today's usage, 
 limit to usage + 2 minutes, then sits in Clock with no UI dumps. It asserts the
 `reason=daily_limit_reached ... source=foreground_clock` line, the limit screen arriving without
 leaving the app, and exactly +1 on the Blocked tile, and it deletes the group on every exit.
+
+## Daily limits count only what they target, #190
+
+**The bug.** A daily limit was always spent by the app's whole foreground time and, once spent,
+hard-blocked whatever its rule covered. So "20 minutes of Reels" with "Block the whole app" off was
+spent by 20 minutes anywhere in Instagram and then blocked Home too; a website's limit was spent by
+browser time, and time on a website never spent anything.
+
+**The rule now.** A limit counts the time on what its rule targets and, spent, blocks only that.
+`domain/usage/LimitScope` decides the scope (four cases, see `rules-and-features.md`); whole-app limits
+are unchanged and still read UsageStats. `EvaluateBlockUseCase.evaluateSpentBudget` is the one path:
+`UsageReads.limitMs` reads the app's time only when the scope counts the app and adds the time on the
+scope's surfaces, and `resolveActiveRules` narrows a spent feature-scoped limit to its features, so
+`BlockEngine`'s `time_budget_exceeded` branch fires only while one of them is on screen (the feature the
+detector reports, passed in as `detectedFeature`). `budgetOnScreen` answers "which limit applies to what
+is on screen now, and how much is left" for the readout and the countdown line.
+
+**What is counted.** `domain/usage/SurfaceTimeClock` (pure) holds what is on screen as a surface key:
+`feature:<KEY>@<package>` for an in-app feature (Reels in Instagram is not Reels in another app) and
+`web:<normalized domain>` for a website, the same key the web session clock uses (`WebSessionKey`), so
+`www.` and `m.` spellings are one surface. It is told by the service where detection already runs:
+`observeSurface` on each feature or URL-bar reading, `leaveUnlessIn` / `stop` when the user leaves, goes
+home, or the screen turns off, and `confirm` on the existing 30-second foreground and web ticks. Only
+surfaces some enabled rule names are recorded (`LimitScope.recordedSurfaces`, once per rule snapshot).
+A span with no confirming event is capped at 75 seconds, so a missed leave can over-count by at most
+that. A span crossing the logical day start is split there.
+
+**Where it is kept.** `data/repository/SurfaceTimeRecorder` (singleton) wraps the clock and writes to
+the Room table `surface_usage` (`SurfaceUsageDay`, primary key `(surface, dayStart)`, `ms`; DB 16->17,
+`MIGRATION_16_17`). Writes are batched from memory: at most every 30 seconds and when the user leaves a
+surface, never per event, always off the main thread; a failed write puts the time back for the next
+batch. The first write of each day deletes rows older than 35 days. Reads (`todayMs`) are today's rows plus what is not
+written yet, on IO. A restart or reboot inside the day continues from the stored total.
+
+**The crash bound.** Time not yet written is lost if the process dies: at most one 30-second batch
+(plus the 75-second cap on an unconfirmed span). That can only under-count, so a limit is reached at
+most that much late, never early.
+
+**Enforcement mid-use.** `TimeRemainingHandler` reads `budgetOnScreen`, so the readout and the
+mid-session block follow the surface: moving from Home onto Reels with the Reels limit spent re-reads
+at once (`observeSurface` resets the debounce) instead of on the next tick. In a browser,
+`CounterCacheRefresher.webEntriesFor` carries `dailyLimitMinutes` into the website's entry, so the web
+tick checks the site's budget and blocks the site mid-visit.
+
+**Copy.** The overlay line says what a narrowed limit is for: "12m left today on Instagram Reels",
+"Daily limit reached on youtube.com", and #202's countdown line "You've used Instagram Reels for 8m
+today" (a website block now shows its own line, it showed none before). Whole-app copy is unchanged.
+
+**Tests.** L1: `SurfaceTimeClockTest`, `LimitScopeTest`, `DailyLimitInfoTest`. L4 data:
+`SurfaceTimeRecorderTest` (batching, restart mid-day, failed write restored, pruning) and
+`NudgeDatabaseMigrationTest` (16->17 creates exactly the table the entity declares). L3 decision:
+`EvaluateBlockSurfaceLimitTest` and `EvaluateSpentBudgetTest`, whose counterfactual (main's whole-app
+read with no narrowing) fails 10 of their 22 cases and passes every whole-app case.
 
 ## Usage reminder, "remind me instead of kicking me" (issue #77)
 

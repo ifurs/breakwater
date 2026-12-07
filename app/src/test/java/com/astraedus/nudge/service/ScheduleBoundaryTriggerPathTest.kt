@@ -1,5 +1,6 @@
 package com.astraedus.nudge.service
 
+import com.astraedus.nudge.testing.FakeSurfaceTime
 import com.astraedus.nudge.data.repository.ContentFilter
 import com.astraedus.nudge.data.repository.toRuleData
 import com.astraedus.nudge.domain.engine.BlockEngine
@@ -69,6 +70,7 @@ class ScheduleBoundaryTriggerPathTest {
     private val useCase = EvaluateBlockUseCase(
         blockRuleRepository = db.repository,
         usageRepository = FakeUsageRepository(screenTime = FakeScreenTime()),
+        surfaceTime = FakeSurfaceTime(),
         blockEngine = BlockEngine(scheduleEvaluator, NudgeLog.NoOp) { calendarAt(clock.now) },
         ruleEvaluator = RuleEvaluator(),
         scheduleEvaluator = scheduleEvaluator,
@@ -220,7 +222,7 @@ class ScheduleBoundaryTriggerPathTest {
     @Test
     fun `the boundary re-check is the ordinary evaluation, so every grant is honoured`() {
         val code = SourceScan.code(service)
-        val recheck = SourceScan.bodyOf(code, "private fun recheckForegroundAtBoundary()")
+        val recheck = SourceScan.bodyOf(code, "private suspend fun recheckForegroundAtBoundary()")
         assertTrue("goes through ScheduleBoundaryWatch.recheckTarget", "ScheduleBoundaryWatch.recheckTarget(" in recheck)
         assertTrue("spends the debounce like the Nuke re-check", "lastEvalTime = 0L" in recheck)
         assertTrue("goes through evaluateForegroundPackage", "evaluateForegroundPackage(front)" in recheck)
@@ -242,7 +244,7 @@ class ScheduleBoundaryTriggerPathTest {
             "boundaryWatch.onScreenOn()",
             "boundaryWatch.onUnlocked()",
             "boundaryWatch.onClockChanged(reason)",
-            "onBoundary = { recheckForegroundAtBoundary() }",
+            "onBoundary = { serviceScope.launch { recheckForegroundAtBoundary() } }",
             "Intent.ACTION_TIME_CHANGED",
             "Intent.ACTION_TIMEZONE_CHANGED",
             "Intent.ACTION_DATE_CHANGED",

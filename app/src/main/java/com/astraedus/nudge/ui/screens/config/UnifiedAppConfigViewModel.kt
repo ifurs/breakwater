@@ -300,6 +300,7 @@ class UnifiedAppConfigViewModel @Inject constructor(
                 reminderEnabled = defaultAppRule?.remindAfterMinutes != null,
                 remindAfterMinutesText = DurationInput.minutesToText(defaultAppRule?.remindAfterMinutes),
                 originalRemindAfterMinutes = defaultAppRule?.remindAfterMinutes,
+                isBrowser = packageName in essentialPackages.browsers(),
                 // Feature overrides
                 availableFeatures = availableFeatures,
                 featureOverrides = featureOverrides,

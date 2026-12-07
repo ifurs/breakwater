@@ -22,6 +22,8 @@ import com.astraedus.nudge.data.preferences.NudgePreferences
 import com.astraedus.nudge.data.repository.DeviceGroupMembers
 import com.astraedus.nudge.data.repository.InstalledAppsRepository
 import com.astraedus.nudge.data.repository.RedirectAppRepository
+import com.astraedus.nudge.data.repository.UsageRepository
+import com.astraedus.nudge.domain.apps.InAppFeature
 import com.astraedus.nudge.domain.block.BlockInForce
 import com.astraedus.nudge.domain.block.OverlayLifecycle
 import com.astraedus.nudge.domain.block.OverlayWindowMode
@@ -30,16 +32,21 @@ import com.astraedus.nudge.domain.emergency.EmergencyPass
 import com.astraedus.nudge.domain.logging.NudgeLog
 import com.astraedus.nudge.domain.model.AllAppsBlock
 import com.astraedus.nudge.domain.model.BlockMode
+import com.astraedus.nudge.domain.usage.SurfaceTime
 import com.astraedus.nudge.domain.usecase.RecordWalkAwayUseCase
 import com.astraedus.nudge.service.BlockLaunchGuard
 import com.astraedus.nudge.service.EmergencyPassManager
+import com.astraedus.nudge.service.InAppDetector
 import com.astraedus.nudge.service.NudgeAccessibilityService
 import com.astraedus.nudge.service.PassthroughManager
-import com.astraedus.nudge.ui.redirect.RedirectAppBubble
+import com.astraedus.nudge.ui.redirect.FirstFrameLookup
+import com.astraedus.nudge.ui.redirect.REDIRECT_FIRST_FRAME_BUDGET_MS
+import com.astraedus.nudge.ui.redirect.RedirectAppBubbles
 import com.astraedus.nudge.ui.redirect.RedirectAppController
 import com.astraedus.nudge.ui.redirect.RedirectAppPickerHost
 import com.astraedus.nudge.ui.theme.NudgeTheme
 import dagger.hilt.android.AndroidEntryPoint
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -56,6 +63,9 @@ class BlockOverlayActivity : ComponentActivity() {
     @Inject lateinit var nudgePreferences: NudgePreferences
     @Inject lateinit var emergencyPassManager: EmergencyPassManager
     @Inject lateinit var recordWalkAway: RecordWalkAwayUseCase
+    /** Today's use of the app being opened (#202): the reading the daily limits spend against. */
+    @Inject lateinit var usageRepository: UsageRepository
+    @Inject lateinit var surfaceTime: SurfaceTime
     @Inject lateinit var rootLogger: NudgeLog
     private val nudgeLogger: NudgeLog by lazy { rootLogger.tagged("BlockOverlay") }
     @Inject lateinit var blockLaunchGuard: BlockLaunchGuard
@@ -96,6 +106,12 @@ class BlockOverlayActivity : ComponentActivity() {
         const val EXTRA_RULE_NAME = "rule_name"
         const val EXTRA_DAILY_TIME_REMAINING_MS = "daily_time_remaining_ms"
         const val EXTRA_DAILY_LIMIT_MINUTES = "daily_limit_minutes"
+
+        /**
+         * True when the block's daily limit counts only time on an in-app feature or a website, not
+         * the whole app (#190), so its lines name what it counts ("12m left today on Instagram Reels").
+         */
+        const val EXTRA_DAILY_LIMIT_SURFACE_ONLY = "daily_limit_surface_only"
 
         /**
          * The package the passthrough grant and the emergency pass belong to, when that is NOT the
@@ -350,11 +366,51 @@ class BlockOverlayActivity : ComponentActivity() {
             .let { if (it < 0) null else it }
         val dailyLimitMinutes = intent.getIntExtra(EXTRA_DAILY_LIMIT_MINUTES, -1)
             .let { if (it < 0) null else it }
+        val dailyLimitSurfaceOnly = intent.getBooleanExtra(EXTRA_DAILY_LIMIT_SURFACE_ONLY, false)
 
         val appLabel = try {
             val appInfo = packageManager.getApplicationInfo(packageName, 0)
             packageManager.getApplicationLabel(appInfo).toString()
         } catch (_: Exception) { null }
+
+        // What the time lines are about (#190): the website or the in-app feature the block is on,
+        // else the app. A limit that counts only that surface names it in its "left today" line.
+        val featureKey = intent.getStringExtra(EXTRA_FEATURE_KEY)
+        val usageSubject = OverlayBlockInfo.usageSubject(
+            packageName = packageName,
+            appLabel = appLabel,
+            featureKey = featureKey,
+            featureLabel = InAppFeature.forKey(featureKey)?.localizedDisplayName(this),
+            webDomain = intent.getStringExtra(EXTRA_WEB_DOMAIN)
+        )
+        val dailyLimitSurface = if (dailyLimitSurfaceOnly) usageSubject.label else null
+
+        // "You've used Instagram for 25m today" on the countdown screens (#202), from the same
+        // reading the daily limits spend against (one queryEvents pass over today, a binder call).
+        // Same ANR rule as the redirect app below: read on IO, never inside the main thread's
+        // runBlocking; the first frame waits for it at most TODAY_USAGE_FIRST_FRAME_BUDGET_MS and
+        // a later answer fills the line in. One state per delivery, so a late answer for an earlier
+        // block is never shown on this one.
+        val todayUsageLookup = if (
+            OverlayBlockInfo.readsTodayUsage(mode, nuke)
+        ) {
+            FirstFrameLookup(lifecycleScope, Dispatchers.IO) {
+                // Never allowed to stop the block from rendering: a failure is no line.
+                try {
+                    // A feature's or a website's own time (#190), else the app's.
+                    usageSubject.surfaces?.let { surfaceTime.todayMs(it) }
+                        ?: usageRepository.getDailyForegroundTimeMs(packageName)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    nudgeLogger.e("today's usage could not be read", e)
+                    null
+                }
+            }
+        } else {
+            null
+        }
+        var todayUsageFirstFrame: FirstFrameLookup.Ready<Long?>? = null
 
         // Read the user's custom overlay messages BEFORE setContent so the first
         // composition already has the resolved pool. The overlay is shown instantly
@@ -375,9 +431,27 @@ class BlockOverlayActivity : ComponentActivity() {
         // Re-checked on every delivery (RedirectAppPolicy.resolve), so a choice uninstalled or
         // blocked since it was made renders as the empty state instead of a door to another block.
         // The block's own packages are excluded too: the blocked app, and the browser for a web block.
+        //
+        // The lookup itself is NOT done on the main thread: it can have to list every installed app
+        // (a rule's group checks a category), which parked this thread past the ANR limit on a moto
+        // g32 (two Play ANRs, 1.31.0 and 1.31.2). It starts on IO now, runs alongside the prefs reads
+        // below, and the first frame waits for it at most REDIRECT_FIRST_FRAME_BUDGET_MS; normally it
+        // is done long before. On a phone slow enough to miss that, the bubble fills in a moment
+        // later (showWhenResolved below). See [FirstFrameLookup] for why the wait is on a Deferred.
         val blockPackages = setOf(packageName, passthroughPackage(intent))
             .filterTo(mutableSetOf()) { it.isNotBlank() }
-        var redirectTarget: InstalledAppsRepository.AppInfo? = null
+        val redirectLookup = FirstFrameLookup(lifecycleScope, Dispatchers.IO) {
+            // Never allowed to stop the block from rendering: a failure here is an empty bubble.
+            try {
+                redirectAppRepository.current(blockPackages)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                nudgeLogger.e("redirect app could not be resolved", e)
+                emptyList()
+            }
+        }
+        var redirectFirstFrame: FirstFrameLookup.Ready<List<InstalledAppsRepository.AppInfo>>? = null
         // "Show the camera on block screens", read before the first frame like everything above:
         // a screen that draws plain and then turns into the camera would be a visible flash.
         var cameraOnBlockScreens = false
@@ -394,6 +468,8 @@ class BlockOverlayActivity : ComponentActivity() {
 
             cameraOnBlockScreens = nudgePreferences.cameraOnBlockScreens.first()
 
+            todayUsageFirstFrame = todayUsageLookup?.awaitWithin(OverlayBlockInfo.TODAY_USAGE_FIRST_FRAME_BUDGET_MS)
+
             passState = resolveEmergencyPassState(
                 packageName = packageName,
                 passEnabled = nudgePreferences.emergencyPassEnabled.first(),
@@ -401,20 +477,18 @@ class BlockOverlayActivity : ComponentActivity() {
                 now = System.currentTimeMillis()
             )
 
-            // Never allowed to stop the block from rendering: a failure here is an empty bubble.
-            redirectTarget = try {
-                redirectAppRepository.current(blockPackages)
-            } catch (e: Exception) {
-                nudgeLogger.e("redirect app could not be resolved", e)
-                null
-            }
+            redirectFirstFrame = redirectLookup.awaitWithin(REDIRECT_FIRST_FRAME_BUDGET_MS)
         }
         val redirect = RedirectAppController(
             repository = redirectAppRepository,
             scope = lifecycleScope,
             blockPackages = blockPackages,
-            initialTarget = redirectTarget
+            initialTargets = redirectFirstFrame?.value.orEmpty()
         )
+        if (redirectFirstFrame == null) {
+            nudgeLogger.w("redirect app not resolved within ${REDIRECT_FIRST_FRAME_BUDGET_MS}ms, filling in")
+            redirect.showWhenResolved { redirectLookup.await() }
+        }
         // Tap = a walk-away to that app, through the ONE walk-away path; long-press = the picker.
         //
         // An All apps block (spec 3.9) hides the bubble: its "Open an allowed app" icons take the
@@ -438,8 +512,8 @@ class BlockOverlayActivity : ComponentActivity() {
         if (isAllApps) fillInGroupMembers(intent, blockPackages) { allowedApps.value = it }
         val redirectBubble: @Composable () -> Unit = if (OverlayBlockInfo.showRedirectBubble(isAllApps)) {
             {
-                RedirectAppBubble(
-                    target = redirect.target,
+                RedirectAppBubbles(
+                    targets = redirect.targets,
                     onLaunch = { navigateHome(redirectPackage = it) },
                     onEdit = redirect::openPicker
                 )
@@ -456,6 +530,13 @@ class BlockOverlayActivity : ComponentActivity() {
             isAllApps = isAllApps,
             exceptNames = if (isAllApps) resolveExceptNames(intent) else emptyList()
         )?.resolve(this)
+        val todayUsage = mutableStateOf(OverlayBlockInfo.todayUsageLine(usageSubject.label, todayUsageFirstFrame?.value))
+        if (todayUsageLookup != null && todayUsageFirstFrame == null) {
+            nudgeLogger.w("today's usage not read within the first-frame budget, filling in")
+            lifecycleScope.launch {
+                todayUsage.value = OverlayBlockInfo.todayUsageLine(usageSubject.label, todayUsageLookup.await())
+            }
+        }
 
         // Grant the pass and return to the blocked app. finish() brings it back to the foreground;
         // the service's isPassActive check then lets it through. NOT navigateHome and NOT a
@@ -523,6 +604,7 @@ class BlockOverlayActivity : ComponentActivity() {
                             appLabel = appLabel,
                             dailyTimeRemainingMs = dailyTimeRemainingMs,
                             dailyLimitMinutes = dailyLimitMinutes,
+                            dailyLimitSurface = dailyLimitSurface,
                             onGoBack = { navigateHome() },
                             ruleName = visibleRuleName,
                             untilText = untilText,
@@ -541,6 +623,8 @@ class BlockOverlayActivity : ComponentActivity() {
                             appLabel = appLabel,
                             dailyTimeRemainingMs = dailyTimeRemainingMs,
                             dailyLimitMinutes = dailyLimitMinutes,
+                            dailyLimitSurface = dailyLimitSurface,
+                            todayUsage = todayUsage.value,
                             onComplete = { onTimerComplete() },
                             onCancel = { navigateHome() },
                             ruleName = visibleRuleName,
@@ -561,6 +645,8 @@ class BlockOverlayActivity : ComponentActivity() {
                             appLabel = appLabel,
                             dailyTimeRemainingMs = dailyTimeRemainingMs,
                             dailyLimitMinutes = dailyLimitMinutes,
+                            dailyLimitSurface = dailyLimitSurface,
+                            todayUsage = todayUsage.value,
                             onComplete = { onTimerComplete() },
                             onCancel = { navigateHome() },
                             ruleName = visibleRuleName,
@@ -580,6 +666,8 @@ class BlockOverlayActivity : ComponentActivity() {
                             appLabel = appLabel,
                             dailyTimeRemainingMs = dailyTimeRemainingMs,
                             dailyLimitMinutes = dailyLimitMinutes,
+                            dailyLimitSurface = dailyLimitSurface,
+                            todayUsage = todayUsage.value,
                             onComplete = { onTimerComplete() },
                             onCancel = { navigateHome() },
                             ruleName = visibleRuleName,
@@ -601,6 +689,8 @@ class BlockOverlayActivity : ComponentActivity() {
                             appLabel = appLabel,
                             dailyTimeRemainingMs = dailyTimeRemainingMs,
                             dailyLimitMinutes = dailyLimitMinutes,
+                            dailyLimitSurface = dailyLimitSurface,
+                            todayUsage = todayUsage.value,
                             onComplete = { onTimerComplete() },
                             onCancel = { navigateHome() },
                             ruleName = visibleRuleName,

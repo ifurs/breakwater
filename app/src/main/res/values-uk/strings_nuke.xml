@@ -140,4 +140,27 @@
         <item quantity="other">Код заблоковано ще на %1$d години. Скануйте ще раз, коли цей час мине.</item>
     </plurals>
     <string name="nuke_timer_refusal_hours_minutes">Код заблоковано ще на %1$d год %2$d хв. Скануйте ще раз, коли цей час мине.</string>
+    <string name="nuke_timer_custom_label">Власний</string>
+    <string name="nuke_timer_bound_text">До 7 днів</string>
+    <plurals name="nuke_timer_days">
+        <item quantity="one">%1$d день</item>
+        <item quantity="few">%1$d дні</item>
+        <item quantity="many">%1$d днів</item>
+        <item quantity="other">%1$d дня</item>
+    </plurals>
+    <plurals name="nuke_timer_refusal_days">
+        <item quantity="one">Код заблоковано ще на %1$d день. Скануйте ще раз, коли цей час мине.</item>
+        <item quantity="few">Код заблоковано ще на %1$d дні. Скануйте ще раз, коли цей час мине.</item>
+        <item quantity="many">Код заблоковано ще на %1$d днів. Скануйте ще раз, коли цей час мине.</item>
+        <item quantity="other">Код заблоковано ще на %1$d дня. Скануйте ще раз, коли цей час мине.</item>
+    </plurals>
+    <plurals name="nuke_timer_refusal_days_hours">
+        <item quantity="one">Код заблоковано ще на %1$d день %2$d год. Скануйте ще раз, коли цей час мине.</item>
+        <item quantity="few">Код заблоковано ще на %1$d дні %2$d год. Скануйте ще раз, коли цей час мине.</item>
+        <item quantity="many">Код заблоковано ще на %1$d днів %2$d год. Скануйте ще раз, коли цей час мине.</item>
+        <item quantity="other">Код заблоковано ще на %1$d дня %2$d год. Скануйте ще раз, коли цей час мине.</item>
+    </plurals>
+    <string name="nuke_timer_custom_set">Задати</string>
+    <string name="nuke_timer_custom_hours">Години</string>
+    <string name="nuke_timer_custom_minutes">Хвилини</string>
 </resources>

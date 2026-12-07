@@ -1,5 +1,7 @@
 package com.astraedus.nudge.ui.overlay
 
+import com.astraedus.nudge.domain.text.UiText
+import com.astraedus.nudge.ui.text.asString
 import androidx.compose.ui.res.stringResource
 import com.astraedus.nudge.R
 import androidx.compose.animation.core.Animatable
@@ -50,6 +52,8 @@ fun BreathingContent(
     appLabel: String? = null,
     dailyTimeRemainingMs: Long? = null,
     dailyLimitMinutes: Int? = null,
+    dailyLimitSurface: String? = null,
+    todayUsage: UiText? = null,
     subtitlePool: List<String> = NudgeMessages.delaySubtitles(),
     canUseEmergencyPass: Boolean = false,
     emergencyLocked: Boolean = false,
@@ -155,9 +159,10 @@ fun BreathingContent(
                     style = MaterialTheme.typography.titleMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
+                TodayUsageText(todayUsage)
                 if (dailyTimeRemainingMs != null && dailyLimitMinutes != null && dailyLimitMinutes > 0) {
                     Text(
-                        text = stringResource(R.string.overlay_left_today, formatDuration(dailyTimeRemainingMs)),
+                        text = OverlayBlockInfo.leftTodayText(dailyTimeRemainingMs, dailyLimitSurface).asString(),
                         style = MaterialTheme.typography.bodyMedium,
                         color = timeRemainingColor(dailyTimeRemainingMs, dailyLimitMinutes)
                     )

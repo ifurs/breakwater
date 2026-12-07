@@ -44,16 +44,16 @@ class GroupBrowserWiringContractTest {
         body(service, "private fun evaluateForegroundPackage(", "private suspend fun evaluateWebDomain(")
     }
     private val evaluateBrowser by lazy {
-        body(service, "private suspend fun evaluateBrowser(", "private suspend fun onWebDomainForeground(")
+        body(service, "private suspend fun evaluateBrowser(", "private fun enforceWebCooldown(")
     }
     private val contentChanged by lazy {
         body(service, "private fun handleWindowContentChanged(", "private fun detectAndEvaluateFeature(")
     }
     private val featureDetection by lazy {
-        body(service, "private fun detectAndEvaluateFeature(", "private fun maintainHostSurfaces(")
+        SourceScan.bodyOf(service, "private fun detectAndEvaluateFeature(")
     }
     private val grantAlive by lazy {
-        body(service, "private fun grantAliveFor(", "private fun floatingVerdictFor(")
+        SourceScan.bodyOf(service, "private fun grantAliveFor(")
     }
     private val grantLets by lazy {
         body(service, "private fun grantLetsThrough(", "private fun passthroughEarned(")
@@ -62,7 +62,7 @@ class GroupBrowserWiringContractTest {
         body(service, "private fun passthroughEarned(", "private fun evaluateForegroundPackage(")
     }
     private val coverage by lazy {
-        body(service, "private fun isCoveredWholeNow(", "private var currentImePackage")
+        SourceScan.bodyOf(service, "private fun isCoveredWholeNow(")
     }
 
     @Test

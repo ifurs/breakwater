@@ -135,4 +135,7 @@
     <string name="settings_camera_title">Показувати камеру на екранах блокування</string>
     <string name="settings_camera_subtitle">Ви бачите себе замість звичайного екрана. Нічого не записується.</string>
     <string name="settings_camera_off_note">Доступ до камери вимкнено, тож екрани блокування лишаються звичайними.</string>
+    <string name="settings_support_title">Підтримати розробника Nudge</string>
+    <string name="settings_support_desc">Nudge, від якого походить Breakwater, безкоштовний. Розробнику Nudge можна подякувати кавою на Ko-fi. Це не підтримка Breakwater.</string>
+    <string name="settings_no_browser">Не знайдено браузера, щоб відкрити %1$s</string>
 </resources>

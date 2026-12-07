@@ -1,5 +1,8 @@
 package com.astraedus.nudge.ui.gallery
 
+import com.astraedus.nudge.testing.XmlTextResolver
+import com.astraedus.nudge.testing.uk
+import com.astraedus.nudge.ui.components.rule.RuleSummary
 import android.app.NotificationManager
 import android.content.Context
 import android.content.ContextWrapper
@@ -10,11 +13,14 @@ import androidx.activity.result.contract.ActivityResultContract
 import androidx.compose.foundation.layout.Column
 import androidx.core.app.ActivityOptionsCompat
 import androidx.compose.foundation.layout.padding
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.remember
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.unit.dp
 import app.cash.paparazzi.DeviceConfig
 import app.cash.paparazzi.Paparazzi
@@ -23,8 +29,14 @@ import com.android.resources.NightMode
 import com.android.resources.ScreenOrientation
 import com.astraedus.nudge.ui.components.rule.ScheduleKind
 import com.astraedus.nudge.ui.components.rule.WhenSection
+import com.astraedus.nudge.ui.overlay.DelayContent
 import com.astraedus.nudge.ui.overlay.HardBlockContent
 import com.astraedus.nudge.ui.redirect.RedirectAppBubble
+import com.astraedus.nudge.ui.redirect.RedirectAppBubbles
+import com.astraedus.nudge.ui.redirect.RedirectAppPickerBody
+import com.astraedus.nudge.domain.model.BlockMode
+import com.astraedus.nudge.ui.screens.allapps.AllAppsForm
+import com.astraedus.nudge.ui.screens.allapps.HowAndWhen
 import com.astraedus.nudge.ui.screens.apps.AppListContent
 import com.astraedus.nudge.ui.navigation.NudgeBottomBar
 import com.astraedus.nudge.ui.navigation.NudgeBottomBarScaffold
@@ -35,6 +47,10 @@ import com.astraedus.nudge.ui.screens.config.UnifiedAppConfigContent
 import com.astraedus.nudge.ui.screens.home.HomeContent
 import com.astraedus.nudge.ui.screens.home.ShortVideoState
 import com.astraedus.nudge.ui.screens.stats.StatsContent
+import com.astraedus.nudge.ui.screens.groups.BlockingFields
+import com.astraedus.nudge.ui.screens.groups.GroupRuleForm
+import com.astraedus.nudge.ui.screens.nuke.NukeCustomDurationFields
+import com.astraedus.nudge.ui.screens.nuke.NukeStatusCard
 import com.astraedus.nudge.ui.theme.NudgeTheme
 import io.mockk.every
 import io.mockk.mockk
@@ -181,6 +197,80 @@ class ScreenGalleryTest {
         )
     }
 
+    /**
+     * The DELAY screen with its "You've used Instagram for 1h 12m today" line (#202) beside the
+     * daily limit's "X left today". The line is built by the production function from a pinned
+     * reading, never read from a clock or the usage service.
+     */
+    @Test
+    fun blockOverlay_delay_todayUsage_light() = snapshot(dark = false) {
+        DelayContent(
+            delaySeconds = 15,
+            onComplete = {},
+            onCancel = {},
+            ruleName = "Evenings",
+            appLabel = GalleryFixtures.BLOCKED_LABEL,
+            dailyTimeRemainingMs = GalleryFixtures.DELAY_REMAINING_TODAY_MS,
+            dailyLimitMinutes = GalleryFixtures.DELAY_DAILY_LIMIT_MINUTES,
+            todayUsage = GalleryFixtures.todayUsageLine(),
+            // One entry each, so the screen's random pick is deterministic; real shipped copy.
+            titlePool = listOf(GalleryFixtures.delayTitle()),
+            subtitlePool = listOf(GalleryFixtures.delaySubtitle()),
+            redirect = { RedirectAppBubble(target = null, onLaunch = {}, onEdit = {}) }
+        )
+    }
+
+    /**
+     * #197 at its tightest: the most redirect apps a block screen shows, on a 360dp phone at 1.3x
+     * font scale. The cap is four because four bubbles are exactly the width this body leaves.
+     */
+    @Test
+    fun blockOverlay_hardBlock_redirectApps_360dp() = snapshot(
+        dark = false,
+        deviceConfig = phone360
+    ) {
+        HardBlockContent(
+            packageName = GalleryFixtures.BLOCKED_PACKAGE,
+            appLabel = GalleryFixtures.BLOCKED_LABEL,
+            onGoBack = {},
+            ruleName = "Evenings",
+            untilText = "Until 9:00 PM",
+            messagePool = listOf(GalleryFixtures.hardBlockMessage()),
+            canUseEmergencyPass = true,
+            redirect = { RedirectAppBubbles(targets = GalleryFixtures.redirectApps(), onLaunch = {}, onEdit = {}) }
+        )
+    }
+
+    /** Two redirect apps: the row stays centred, not pushed to one side. */
+    @Test
+    fun blockOverlay_hardBlock_twoRedirectApps_dark() = snapshot(dark = true) {
+        HardBlockContent(
+            packageName = GalleryFixtures.BLOCKED_PACKAGE,
+            appLabel = GalleryFixtures.BLOCKED_LABEL,
+            onGoBack = {},
+            ruleName = "Evenings",
+            untilText = "Until 9:00 PM",
+            messagePool = listOf(GalleryFixtures.hardBlockMessage()),
+            canUseEmergencyPass = true,
+            redirect = {
+                RedirectAppBubbles(targets = GalleryFixtures.redirectApps().take(2), onLaunch = {}, onEdit = {})
+            }
+        )
+    }
+
+    /** The picker at the cap: four ticked in order, the rest disabled until one is unticked. */
+    @Test
+    fun redirectPicker_full_light() = snapshot(dark = false) {
+        Surface(color = MaterialTheme.colorScheme.surfaceContainerLow) {
+            RedirectAppPickerBody(
+                candidates = GalleryFixtures.redirectPickerCandidates(),
+                selected = GalleryFixtures.redirectApps().map { it.packageName },
+                onToggle = {},
+                onDone = {}
+            )
+        }
+    }
+
     @Test
     fun whenSection_firstUnlock_360dp() = snapshot(
         dark = false,
@@ -288,10 +378,212 @@ class ScreenGalleryTest {
         }
     }
 
-    /** The same row registers a permission launcher; nothing in a golden ever launches it. */
+    /** #198: the off card's "Lock code for" row showing a custom length. */
+    @Test
+    fun nukeCard_off_customLock_light() = snapshot(dark = false) {
+        nukeCard { NukeStatusCard(GalleryFixtures.nukeOffCustomLock(), hasCamera = true, {}, {}, {}) }
+    }
+
+    /** #198: the ON card counting a long code lock down in days. */
+    @Test
+    fun nukeCard_on_lockedForDays_dark() = snapshot(dark = true) {
+        nukeCard {
+            NukeStatusCard(
+                GalleryFixtures.nukeOn(),
+                hasCamera = true,
+                onScanToggle = {},
+                onNukeNow = {},
+                onEmergencyEnd = {},
+                timerLeftMs = GalleryFixtures.nukeLongLockLeftMs()
+            )
+        }
+    }
+
+    /**
+     * #198: the "Custom" entry's two fields (the dialog around them is a separate window, which
+     * layoutlib does not draw).
+     */
+    @Test
+    fun nukeCustomDuration_fields_light() = snapshot(dark = false) {
+        nukeCard {
+            NukeCustomDurationFields(
+                hours = TextFieldValue("12"),
+                minutes = TextFieldValue(""),
+                onHoursChange = {},
+                onMinutesChange = {}
+            )
+        }
+    }
+
+    // Ukrainian versions of the screens the upstream merge added: no English may show on them.
+
+    @Test
+    fun blockOverlay_delay_todayUsage_uk_light() = snapshot(dark = false, deviceConfig = ukrainian()) {
+        val uk = XmlTextResolver.ukrainian
+        DelayContent(
+            delaySeconds = 15,
+            onComplete = {},
+            onCancel = {},
+            ruleName = "Evenings",
+            appLabel = GalleryFixtures.BLOCKED_LABEL,
+            dailyTimeRemainingMs = GalleryFixtures.DELAY_REMAINING_TODAY_MS,
+            dailyLimitMinutes = GalleryFixtures.DELAY_DAILY_LIMIT_MINUTES,
+            dailyLimitSurface = "Instagram Reels",
+            todayUsage = GalleryFixtures.todayUsageLine(),
+            titlePool = listOf(GalleryFixtures.delayTitle(uk)),
+            subtitlePool = listOf(GalleryFixtures.delaySubtitle(uk)),
+            redirect = { RedirectAppBubble(target = null, onLaunch = {}, onEdit = {}) }
+        )
+    }
+
+    @Test
+    fun blockOverlay_hardBlock_redirectApps_uk_360dp() = snapshot(
+        dark = false,
+        deviceConfig = ukrainian(phone360)
+    ) {
+        HardBlockContent(
+            packageName = GalleryFixtures.BLOCKED_PACKAGE,
+            appLabel = GalleryFixtures.BLOCKED_LABEL,
+            onGoBack = {},
+            ruleName = "Evenings",
+            untilText = RuleSummary.untilText("21:00").uk(),
+            messagePool = listOf(GalleryFixtures.hardBlockMessage(XmlTextResolver.ukrainian)),
+            canUseEmergencyPass = true,
+            dailyLimitSurface = "Instagram Reels",
+            redirect = { RedirectAppBubbles(targets = GalleryFixtures.redirectApps(), onLaunch = {}, onEdit = {}) }
+        )
+    }
+
+    @Test
+    fun redirectPicker_full_uk_light() = snapshot(dark = false, deviceConfig = ukrainian()) {
+        Surface(color = MaterialTheme.colorScheme.surfaceContainerLow) {
+            RedirectAppPickerBody(
+                candidates = GalleryFixtures.redirectPickerCandidates(),
+                selected = GalleryFixtures.redirectApps().map { it.packageName },
+                onToggle = {},
+                onDone = {}
+            )
+        }
+    }
+
+    @Test
+    fun nukeCard_off_customLock_uk_light() = snapshot(dark = false, deviceConfig = ukrainian()) {
+        nukeCard { NukeStatusCard(GalleryFixtures.nukeOffCustomLock(), hasCamera = true, {}, {}, {}) }
+    }
+
+    @Test
+    fun nukeCard_on_lockedForDays_uk_dark() = snapshot(dark = true, deviceConfig = ukrainian()) {
+        nukeCard {
+            NukeStatusCard(
+                GalleryFixtures.nukeOn(),
+                hasCamera = true,
+                onScanToggle = {},
+                onNukeNow = {},
+                onEmergencyEnd = {},
+                timerLeftMs = GalleryFixtures.nukeLongLockLeftMs()
+            )
+        }
+    }
+
+    @Test
+    fun nukeCustomDuration_fields_uk_light() = snapshot(dark = false, deviceConfig = ukrainian()) {
+        nukeCard {
+            NukeCustomDurationFields(
+                hours = TextFieldValue("12"),
+                minutes = TextFieldValue(""),
+                onHoursChange = {},
+                onMinutesChange = {}
+            )
+        }
+    }
+
+    /** A Nuke component on the screen background, at the screen's 16dp gutter. */
+    @Composable
+    private fun nukeCard(content: @Composable () -> Unit) {
+        Surface(color = MaterialTheme.colorScheme.background) {
+            Column(Modifier.padding(16.dp)) { content() }
+        }
+    }
+
+    // The How / When block of the two "many apps" editors. Both are drawn here so that sharing
+    // one implementation between them can be proved not to move a pixel in either.
+
+    @Test
+    fun allAppsEditor_howAndWhen_delay_daysTimes_light() = snapshot(dark = false) {
+        editorSection {
+            HowAndWhen(
+                form = AllAppsForm(mode = BlockMode.DELAY, waitSeconds = 30, scheduled = true),
+                onFormChange = {},
+                dayStartMinute = 4 * 60,
+                startsAtNextUnlock = false,
+                onDayStartMinuteChange = {}
+            )
+        }
+    }
+
+    @Test
+    fun allAppsEditor_howAndWhen_hardBlock_allTime_dark() = snapshot(dark = true) {
+        editorSection {
+            HowAndWhen(
+                form = AllAppsForm(mode = BlockMode.HARD_BLOCK),
+                onFormChange = {},
+                dayStartMinute = 4 * 60,
+                startsAtNextUnlock = false,
+                onDayStartMinuteChange = {}
+            )
+        }
+    }
+
+    @Test
+    fun groupEditor_blockingFields_dailyLimit_firstUnlock_light() = snapshot(dark = false) {
+        editorSection {
+            BlockingFields(
+                form = GroupRuleForm(
+                    mode = BlockMode.DELAY,
+                    waitSeconds = 15,
+                    dailyLimitEnabled = true,
+                    dailyLimitMinutes = 30,
+                    firstUnlock = true,
+                    firstUnlockMinutes = 30,
+                    scheduleDays = GroupRuleForm.ALL_DAYS
+                ),
+                onFormChange = {},
+                dayStartMinute = 4 * 60,
+                startsAtNextUnlock = true,
+                onDayStartMinuteChange = {}
+            )
+        }
+    }
+
+    @Test
+    fun groupEditor_blockingFields_hold_daysTimes_dark() = snapshot(dark = true) {
+        editorSection {
+            BlockingFields(
+                form = GroupRuleForm(mode = BlockMode.HOLD, waitSeconds = 5, scheduled = true),
+                onFormChange = {},
+                dayStartMinute = 4 * 60,
+                startsAtNextUnlock = false,
+                onDayStartMinuteChange = {}
+            )
+        }
+    }
+
+    /**
+     * The mode picker registers a camera-permission launcher (Mirror), which needs an activity's
+     * result registry. There is no activity here, so it gets one that launches nothing.
+     */
+    @Composable
+    private fun editorSection(content: @Composable () -> Unit) {
+        CompositionLocalProvider(LocalActivityResultRegistryOwner provides NoActivityResults) {
+            Surface(color = MaterialTheme.colorScheme.background) {
+                Column { content() }
+            }
+        }
+    }
+
     private object NoActivityResults : ActivityResultRegistryOwner {
         override val activityResultRegistry = object : ActivityResultRegistry() {
-            override fun <I : Any?, O : Any?> onLaunch(
+            override fun <I, O> onLaunch(
                 requestCode: Int,
                 contract: ActivityResultContract<I, O>,
                 input: I,

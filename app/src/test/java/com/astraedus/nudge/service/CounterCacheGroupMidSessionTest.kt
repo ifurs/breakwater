@@ -1,5 +1,7 @@
 package com.astraedus.nudge.service
 
+import com.astraedus.nudge.domain.health.GlobalEnabledProvider
+import com.astraedus.nudge.testing.FakeSurfaceTime
 import com.astraedus.nudge.MainDispatcherRule
 import com.astraedus.nudge.data.repository.ContentFilter
 import com.astraedus.nudge.data.repository.RuleSnapshot
@@ -26,6 +28,8 @@ import io.mockk.mockk
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.job
+import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceUntilIdle
@@ -93,6 +97,7 @@ class CounterCacheGroupMidSessionTest {
             override suspend fun enabledRules() = snapshot.enabledRules
         },
         usageRepository = usage,
+        surfaceTime = FakeSurfaceTime(),
         blockEngine = BlockEngine(ScheduleEvaluator(FirstUnlockState.NONE), NudgeLog.NoOp, pinnedClock),
         ruleEvaluator = RuleEvaluator(),
         scheduleEvaluator = ScheduleEvaluator(FirstUnlockState.NONE),
@@ -122,10 +127,9 @@ class CounterCacheGroupMidSessionTest {
         val tickScope = TestScope(dispatcher)
         val handler = TimeRemainingHandler(
             timeRemainingOverlayManager = SilentOverlay(),
-            usageRepository = usage,
+            budgets = { pkg -> evaluate.budgetOnScreen(pkg, browser = false, detectedFeature = null, urlBarText = null) },
             preferences = AlwaysOn(),
             counterCache = cache,
-            passthroughManager = PassthroughManager(),
             logger = NudgeLog.NoOp,
             serviceScope = tickScope,
             onTimeLimitExceeded = { pkg, limit -> fired += pkg to limit }
@@ -134,7 +138,7 @@ class CounterCacheGroupMidSessionTest {
         // One second past the group's per-app budget, while still in the app.
         screenTime.todayMs[member] = limitMinutes * 60_000L + 1_000L
         handler.maybeUpdate(member)
-        tickScope.advanceUntilIdle()
+        tickScope.settle()
 
         assertEquals(listOf(member to limitMinutes), fired)
 
@@ -154,14 +158,26 @@ class CounterCacheGroupMidSessionTest {
         val fired = mutableListOf<Pair<String, Int>>()
         val tickScope = TestScope(dispatcher)
         val handler = TimeRemainingHandler(
-            SilentOverlay(), usage, AlwaysOn(), cache, PassthroughManager(), NudgeLog.NoOp, tickScope
+            SilentOverlay(),
+            { pkg -> evaluate.budgetOnScreen(pkg, browser = false, detectedFeature = null, urlBarText = null) },
+            AlwaysOn(), cache, NudgeLog.NoOp, tickScope
         ) { pkg, limit -> fired += pkg to limit }
 
         screenTime.todayMs[member] = limitMinutes * 60_000L - 1_000L
         handler.maybeUpdate(member)
-        tickScope.advanceUntilIdle()
+        tickScope.settle()
 
         assertTrue(fired.isEmpty())
+    }
+
+    /**
+     * Runs the tick to its end. The budget is read through the real use case, whose UsageStats read
+     * hops to `Dispatchers.IO`, a real thread that `advanceUntilIdle` does not wait for: with it
+     * alone, "fires nothing" passed whether or not the budget was spent. So the tick's own jobs are
+     * joined, which lets the test scheduler run the hops back to Main as they arrive.
+     */
+    private suspend fun TestScope.settle() {
+        coroutineContext.job.children.toList().joinAll()
     }
 
     private class SilentOverlay : TimeRemainingOverlayManagerApi {

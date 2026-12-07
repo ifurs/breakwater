@@ -15,7 +15,7 @@ import org.junit.Test
  * By design a DIRECT rule on a browser only blocks websites: the service sends a browser to
  * `evaluateBrowser`, which evaluates the app itself for GROUP rules only (spec follow-up F5). So the
  * editor must not say "Opening Chrome triggers the block below." for a browser. The branch is decided
- * by [WebDomainDetector.isBrowserPackage], the same list the service routes with.
+ * by [UnifiedAppConfigState.isBrowser], which the view model reads from the device browser list.
  */
 class BrowserWholeAppSectionTest {
 
@@ -23,7 +23,13 @@ class BrowserWholeAppSectionTest {
     private val instagram = "com.instagram.android"
 
     private fun state(pkg: String, mode: BlockMode = BlockMode.BREATHING) =
-        UnifiedAppConfigState(packageName = pkg, appName = pkg, defaultMode = mode)
+        UnifiedAppConfigState(
+            packageName = pkg,
+            appName = pkg,
+            defaultMode = mode,
+            // The view model sets this from the device's browser list (the one the engine uses).
+            isBrowser = pkg in WebDomainDetector.BROWSER_URL_BAR_IDS
+        )
 
     @Test
     fun `every browser the service routes is a browser in the editor`() {

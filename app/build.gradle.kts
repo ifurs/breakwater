@@ -25,8 +25,8 @@ android {
         applicationId = "dev.ifurs.breakwater"
         minSdk = 26
         targetSdk = 36
-        versionCode = 79
-        versionName = "1.31.0"
+        versionCode = 89
+        versionName = "1.34.1"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }

@@ -9,15 +9,18 @@
     <string name="redirect_bubble_empty_caption">Somewhere worth going instead</string>
     <string name="redirect_bubble_caption">Go here instead</string>
 
-    <string name="redirect_settings_title">Redirect app</string>
+    <string name="redirect_settings_title">Redirect apps</string>
     <string name="redirect_settings_summary_empty">Offer one better app on every block screen, like a to-do list or a reader.</string>
     <string name="redirect_settings_summary_set">%1$s is offered on every block screen. Tap to change or remove.</string>
 
-    <string name="redirect_picker_subtitle">It sits on every block screen. One tap takes you there instead.</string>
+    <string name="redirect_picker_subtitle">Up to %1$d, on every block screen. One tap takes you there instead.</string>
     <string name="redirect_picker_remove">Remove</string>
     <string name="redirect_picker_search">Search apps…</string>
     <string name="redirect_picker_empty">No apps to offer.</string>
     <string name="redirect_picker_no_match">No apps match \"%1$s\".</string>
     <string name="redirect_picker_current">Current choice</string>
     <string name="redirect_picker_not_offered">Apps you block, and apps on your Nuke list, are not offered: going there would only meet another block.</string>
+    <string name="redirect_picker_title">Pick better apps</string>
+    <string name="redirect_settings_summary_none">None</string>
+    <string name="redirect_settings_summary_more">%1$s +%2$d</string>
 </resources>

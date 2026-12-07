@@ -1,5 +1,7 @@
 package com.astraedus.nudge.ui.overlay
 
+import com.astraedus.nudge.domain.text.UiText
+import com.astraedus.nudge.ui.text.asString
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -61,6 +63,8 @@ fun MirrorContent(
     appLabel: String? = null,
     dailyTimeRemainingMs: Long? = null,
     dailyLimitMinutes: Int? = null,
+    dailyLimitSurface: String? = null,
+    todayUsage: UiText? = null,
     titlePool: List<String> = NudgeMessages.delayTitles(),
     subtitlePool: List<String> = NudgeMessages.delaySubtitles(),
     canUseEmergencyPass: Boolean = false,
@@ -105,6 +109,8 @@ fun MirrorContent(
             appLabel = appLabel,
             dailyTimeRemainingMs = dailyTimeRemainingMs,
             dailyLimitMinutes = dailyLimitMinutes,
+            dailyLimitSurface = dailyLimitSurface,
+            todayUsage = todayUsage,
             canUseEmergencyPass = canUseEmergencyPass,
             emergencyLocked = emergencyLocked,
             nextPassMs = nextPassMs,
@@ -120,6 +126,8 @@ fun MirrorContent(
             appLabel = appLabel,
             dailyTimeRemainingMs = dailyTimeRemainingMs,
             dailyLimitMinutes = dailyLimitMinutes,
+            dailyLimitSurface = dailyLimitSurface,
+            todayUsage = todayUsage,
             titlePool = titlePool,
             subtitlePool = subtitlePool,
             canUseEmergencyPass = canUseEmergencyPass,
@@ -146,6 +154,8 @@ private fun MirrorCameraBody(
     appLabel: String?,
     dailyTimeRemainingMs: Long?,
     dailyLimitMinutes: Int?,
+    dailyLimitSurface: String?,
+    todayUsage: UiText?,
     canUseEmergencyPass: Boolean,
     emergencyLocked: Boolean,
     nextPassMs: Long,
@@ -200,11 +210,13 @@ private fun MirrorCameraBody(
                                         style = MaterialTheme.typography.titleMedium,
                                         color = Color.White
                                     )
+                                    // White like the name above it: this sits on the camera feed.
+                                    TodayUsageText(todayUsage, color = Color.White)
                                     if (dailyTimeRemainingMs != null &&
                                         dailyLimitMinutes != null && dailyLimitMinutes > 0
                                     ) {
                                         Text(
-                                            text = stringResource(R.string.overlay_left_today, formatDuration(dailyTimeRemainingMs)),
+                                            text = OverlayBlockInfo.leftTodayText(dailyTimeRemainingMs, dailyLimitSurface).asString(),
                                             style = MaterialTheme.typography.bodyMedium,
                                             color = timeRemainingColor(dailyTimeRemainingMs, dailyLimitMinutes)
                                         )

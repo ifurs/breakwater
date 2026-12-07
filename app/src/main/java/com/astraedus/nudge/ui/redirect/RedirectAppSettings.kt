@@ -2,6 +2,8 @@ package com.astraedus.nudge.ui.redirect
 
 import androidx.compose.ui.res.stringResource
 import com.astraedus.nudge.R
+import com.astraedus.nudge.domain.text.UiText
+import com.astraedus.nudge.ui.text.asString
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.size
@@ -35,25 +37,28 @@ class RedirectAppSettingsViewModel @Inject constructor(
 }
 
 /**
- * The Settings row for the redirect app, so the feature can be found, changed and cleared without
- * first being blocked. Opens the same picker the overlay's bubble does.
+ * What the Settings row says is chosen: "None", the one app's name, or the first app's name and
+ * how many more ("Wikipedia +2"). Only apps that would show on a block screen are passed in, so an
+ * uninstalled one is never counted.
+ */
+internal fun redirectAppsSummary(names: List<String>): UiText = when (names.size) {
+    0 -> UiText.of(R.string.redirect_settings_summary_none)
+    1 -> UiText.raw(names.first())
+    else -> UiText.of(R.string.redirect_settings_summary_more, names.first(), names.size - 1)
+}
+
+/**
+ * The Settings row for the redirect apps, so the feature can be found, changed and cleared without
+ * first being blocked. Opens the same picker the overlay's bubbles do.
  */
 @Composable
 fun RedirectAppSettingsRow(controller: RedirectAppController) {
-    val target = controller.target
+    val targets = controller.targets
     ListItem(
         headlineContent = { Text(stringResource(R.string.redirect_settings_title)) },
-        supportingContent = {
-            Text(
-                if (target == null) {
-                    stringResource(R.string.redirect_settings_summary_empty)
-                } else {
-                    stringResource(R.string.redirect_settings_summary_set, target.appName)
-                }
-            )
-        },
+        supportingContent = { Text(redirectAppsSummary(targets.map { it.appName }).asString()) },
         leadingContent = {
-            val icon = target?.icon
+            val icon = targets.firstOrNull()?.icon
             if (icon != null) {
                 val bitmap = remember(icon) { icon.toBitmap(96, 96).asImageBitmap() }
                 Image(bitmap = bitmap, contentDescription = null, modifier = Modifier.size(24.dp))

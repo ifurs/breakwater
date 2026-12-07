@@ -84,4 +84,9 @@
     <string name="overlay_rule_nuke">Nuke</string>
 
     <string name="overlay_mirror_still_want">Still want it?</string>
+    <string name="overlay_left_today_on">%1$s left today on %2$s</string>
+    <string name="overlay_daily_limit_reached_on">Daily limit reached on %1$s</string>
+    <string name="overlay_used_today">You\'ve used %1$s for %2$s today</string>
+    <string name="overlay_feature_instagram_explore">Instagram Explore</string>
+    <string name="overlay_feature_tiktok_feed">TikTok Feed</string>
 </resources>

@@ -12,8 +12,13 @@ import com.astraedus.nudge.data.db.entity.BlockRule
 import com.astraedus.nudge.data.repository.InstalledAppsRepository.AppInfo
 import com.astraedus.nudge.domain.model.BlockMode
 import com.astraedus.nudge.domain.model.FeatureMode
+import com.astraedus.nudge.domain.nuke.NukeClockReading
+import com.astraedus.nudge.domain.nuke.NukeKeyKind
+import com.astraedus.nudge.domain.nuke.NukeTimer
 import com.astraedus.nudge.domain.packages.AppCategory
+import com.astraedus.nudge.domain.redirect.RedirectAppPolicy
 import com.astraedus.nudge.ui.overlay.NudgeMessages
+import com.astraedus.nudge.ui.overlay.OverlayBlockInfo
 import com.astraedus.nudge.ui.screens.apps.AppListUiState
 import com.astraedus.nudge.ui.screens.apps.buildManageAppsSections
 import com.astraedus.nudge.ui.screens.home.HomeCharts
@@ -26,6 +31,7 @@ import com.astraedus.nudge.ui.screens.home.ShortVideoBlocks
 import com.astraedus.nudge.ui.screens.home.ShortVideoState
 import com.astraedus.nudge.ui.screens.stats.AppUsageStat
 import com.astraedus.nudge.ui.screens.stats.StatsUiState
+import com.astraedus.nudge.ui.screens.nuke.NukeUiState
 import com.astraedus.nudge.ui.screens.stats.charts.DayData
 import com.astraedus.nudge.ui.screens.stats.charts.TrendDay
 
@@ -42,11 +48,25 @@ internal object GalleryFixtures {
     const val BLOCKED_LABEL = "Instagram"
 
     /** A real shipped overlay line, so the golden shows the copy users see. */
-    fun hardBlockMessage(): String =
-        XmlTextResolver.english.stringArray(NudgeMessages.HARD_BLOCK_MESSAGES).first()
+    fun hardBlockMessage(resolver: XmlTextResolver = XmlTextResolver.english): String =
+        resolver.stringArray(NudgeMessages.HARD_BLOCK_MESSAGES).first()
 
     private const val MINUTE_MS = 60_000L
     private const val HOUR_MS = 60 * MINUTE_MS
+
+    /** Real shipped delay-screen lines (NudgeMessages), so the golden shows the copy users see. */
+    fun delayTitle(resolver: XmlTextResolver = XmlTextResolver.english): String =
+        resolver.stringArray(NudgeMessages.DELAY_TITLES).first()
+    fun delaySubtitle(resolver: XmlTextResolver = XmlTextResolver.english): String =
+        resolver.stringArray(NudgeMessages.DELAY_SUBTITLES).first()
+
+    /** A 90-minute daily limit with 1h 12m used today, so the two lines beside each other agree. */
+    const val DELAY_DAILY_LIMIT_MINUTES = 90
+    private const val DELAY_USED_TODAY_MS = 72 * MINUTE_MS
+    const val DELAY_REMAINING_TODAY_MS = DELAY_DAILY_LIMIT_MINUTES * MINUTE_MS - DELAY_USED_TODAY_MS
+
+    /** The line through the production function, never retyped copy. */
+    fun todayUsageLine(): UiText? = OverlayBlockInfo.todayUsageLine(BLOCKED_LABEL, DELAY_USED_TODAY_MS)
 
     /**
      * A typical mid-week dashboard: protection on, usage permission granted, a week of history
@@ -153,6 +173,30 @@ internal object GalleryFixtures {
     /** Nuke set up (a key exists) but idle, guarding four apps. */
     fun nukeSummary(): NukeSummary = NukeSummary(active = false, hasKey = true, appCount = 4)
 
+    /** The Nuke screen's off card with a key paired and a custom 16-hour code lock picked (#198). */
+    fun nukeOffCustomLock(): NukeUiState = NukeUiState(
+        loading = false,
+        active = false,
+        hasKey = true,
+        keyKind = NukeKeyKind.GENERATED_QR,
+        nukedCount = 3,
+        timerChoiceMinutes = 16 * 60
+    )
+
+    /** The Nuke screen's ON card, three apps nuked. */
+    fun nukeOn(): NukeUiState = nukeOffCustomLock().copy(active = true, timerChoiceMinutes = NukeTimer.MAX_CHOICE_MINUTES)
+
+    /**
+     * Time left on a 7-day code lock (#198) after 4 days 21 hours of phone time: 2 days 3 hours,
+     * computed by the production timer on pinned clock readings, never the wall clock.
+     */
+    fun nukeLongLockLeftMs(): Long {
+        val hour = 60 * 60_000L
+        val start = NukeClockReading(elapsedMs = 0, bootCount = 1)
+        return NukeTimer.start(NukeTimer.MAX_CHOICE_MINUTES, start)!!
+            .remainingMs(NukeClockReading(elapsedMs = (4 * 24 + 21) * hour, bootCount = 1))
+    }
+
     /**
      * A typical Manage Apps list, built by the production [buildManageAppsSections]:
      * a "Social" category group on Delay, YouTube on Breathing with a 30-minute limit, Reddit with
@@ -199,6 +243,23 @@ internal object GalleryFixtures {
             isLoading = false
         )
     }
+
+    /**
+     * A full list of redirect apps (#197), in the order picked: one name long enough to be cut
+     * short under its bubble, and one app without an icon, to show the initial it falls back to.
+     */
+    fun redirectApps(): List<AppInfo> = listOf(
+        app("org.wikipedia", "Wikipedia", AppCategory.NEWS, 0xFF333333),
+        app("com.duolingo", "Duolingo", AppCategory.UNDEFINED, null),
+        app("com.google.android.calendar", "Google Calendar", AppCategory.PRODUCTIVITY, 0xFF1A73E8),
+        app("com.spotify.music", "Spotify", AppCategory.AUDIO, 0xFF1DB954)
+    ).take(RedirectAppPolicy.MAX_APPS)
+
+    /** The redirect picker's rows: the picked apps plus two more, which the cap leaves disabled. */
+    fun redirectPickerCandidates(): List<AppInfo> = redirectApps() + listOf(
+        app("org.tasks", "Tasks", AppCategory.PRODUCTIVITY, 0xFF6750A4),
+        app("com.android.chrome", "Chrome", AppCategory.PRODUCTIVITY, 0xFF4285F4)
+    )
 
     /** A flat brand-coloured tile standing in for a launcher icon; null = no icon at all. */
     private fun app(pkg: String, name: String, category: AppCategory, color: Long?): AppInfo {

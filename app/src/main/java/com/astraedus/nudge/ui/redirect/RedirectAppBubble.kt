@@ -1,8 +1,8 @@
 package com.astraedus.nudge.ui.redirect
 
+import android.graphics.drawable.Drawable
 import androidx.compose.ui.res.stringResource
 import com.astraedus.nudge.R
-import android.graphics.drawable.Drawable
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -11,6 +11,7 @@ import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
@@ -25,6 +26,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.key
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -55,16 +57,62 @@ import com.astraedus.nudge.data.repository.InstalledAppsRepository
 internal const val REDIRECT_LONG_PRESS_MS = 600L
 
 /**
- * The one "better app" on a block screen.
+ * Width of one bubble when several share the row: the 64dp bubble plus 2dp a side. Four of these
+ * with [BubbleGap] between them are exactly 296dp, the room a 360dp phone leaves inside a block
+ * body's 32dp padding (`RedirectAppPolicy.MAX_APPS` is four for this reason).
+ */
+internal val RowBubbleWidth = 68.dp
+internal val BubbleGap = 8.dp
+
+/**
+ * The block screen's redirect apps (#197), in the order picked.
+ *
+ * None or one: exactly the single bubble it has always been ([RedirectAppBubble]). Two or more:
+ * one centred row of the same bubbles, each [RowBubbleWidth] wide with just the app's name under
+ * it ("Go here instead" four times over would be noise). Each bubble shares the row by weight, so
+ * a phone narrower than 360dp shrinks them rather than pushing the last one off screen.
+ */
+@Composable
+fun RedirectAppBubbles(
+    targets: List<InstalledAppsRepository.AppInfo>,
+    onLaunch: (packageName: String) -> Unit,
+    onEdit: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    if (targets.size <= 1) {
+        RedirectAppBubble(target = targets.firstOrNull(), onLaunch = onLaunch, onEdit = onEdit, modifier = modifier)
+        return
+    }
+    Row(
+        horizontalArrangement = Arrangement.spacedBy(BubbleGap, Alignment.CenterHorizontally),
+        modifier = modifier
+    ) {
+        targets.forEach { app ->
+            key(app.packageName) {
+                RedirectAppBubble(
+                    target = app,
+                    onLaunch = onLaunch,
+                    onEdit = onEdit,
+                    inRow = true,
+                    modifier = Modifier.weight(1f, fill = false)
+                )
+            }
+        }
+    }
+}
+
+/**
+ * One "better app" on a block screen.
  *
  * - **Empty** ([target] null): a dashed ring with a plus, "Pick a better app". Tap or long-press
  *   opens the picker.
  * - **Set**: the app's icon and name. Tap = [onLaunch], which the overlay routes through its ONE
  *   walk-away path (the row, the departure window, no grant). Long-press (haptic) = [onEdit], to
  *   change or remove it.
+ * - [inRow]: one of several in [RedirectAppBubbles]: narrower, and only the name under the icon.
  *
  * Stateless: whether a saved app may be shown at all was decided before this was composed
- * (`RedirectAppPolicy.resolve`), so a target here is always launchable and never a blocked app.
+ * (`RedirectAppPolicy.resolveAll`), so a target here is always launchable and never a blocked app.
  */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
@@ -72,7 +120,8 @@ fun RedirectAppBubble(
     target: InstalledAppsRepository.AppInfo?,
     onLaunch: (packageName: String) -> Unit,
     onEdit: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    inRow: Boolean = false
 ) {
     val haptics = LocalHapticFeedback.current
     val base = LocalViewConfiguration.current
@@ -98,7 +147,7 @@ fun RedirectAppBubble(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.Center,
             modifier = modifier
-                .widthIn(max = 200.dp)
+                .widthIn(max = if (inRow) RowBubbleWidth else 200.dp)
                 .clip(RoundedCornerShape(20.dp))
                 .combinedClickable(
                     role = Role.Button,
@@ -113,7 +162,7 @@ fun RedirectAppBubble(
                     }
                 )
                 .semantics(mergeDescendants = true) { contentDescription = description }
-                .padding(horizontal = 16.dp, vertical = 8.dp)
+                .padding(horizontal = if (inRow) 2.dp else 16.dp, vertical = 8.dp)
         ) {
             if (target == null) EmptyBubble() else AppBubble(target.icon, target.appName)
 
@@ -121,7 +170,7 @@ fun RedirectAppBubble(
 
             Text(
                 text = target?.appName ?: stringResource(R.string.redirect_pick_better_app),
-                style = MaterialTheme.typography.labelLarge,
+                style = if (inRow) MaterialTheme.typography.labelMedium else MaterialTheme.typography.labelLarge,
                 color = if (target == null) {
                     MaterialTheme.colorScheme.primary
                 } else {
@@ -131,14 +180,16 @@ fun RedirectAppBubble(
                 overflow = TextOverflow.Ellipsis,
                 textAlign = TextAlign.Center
             )
-            Text(
-                text = stringResource(
-                    if (target == null) R.string.redirect_bubble_empty_caption else R.string.redirect_bubble_caption
-                ),
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                textAlign = TextAlign.Center
-            )
+            if (!inRow) {
+                Text(
+                    text = stringResource(
+                        if (target == null) R.string.redirect_bubble_empty_caption else R.string.redirect_bubble_caption
+                    ),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    textAlign = TextAlign.Center
+                )
+            }
         }
     }
 }

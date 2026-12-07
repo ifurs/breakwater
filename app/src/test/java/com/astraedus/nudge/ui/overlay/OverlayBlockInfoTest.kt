@@ -1,13 +1,16 @@
 package com.astraedus.nudge.ui.overlay
 
 import com.astraedus.nudge.testing.en
+import com.astraedus.nudge.domain.model.BlockMode
+import com.astraedus.nudge.domain.usage.SurfaceKey
+import com.astraedus.nudge.domain.web.WebSessionKey
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
-/** L1 (pure unit): the block screen's All apps decisions (spec 3.9). */
+/** L1 (pure unit): the block screen's All apps decisions (spec 3.9) and its used-today line (#202). */
 class OverlayBlockInfoTest {
 
     private val always: (String) -> Boolean = { true }
@@ -83,5 +86,105 @@ class OverlayBlockInfoTest {
     fun `the redirect bubble is hidden for All apps and shown otherwise`() {
         assertFalse(OverlayBlockInfo.showRedirectBubble(isAllApps = true))
         assertTrue(OverlayBlockInfo.showRedirectBubble(isAllApps = false))
+    }
+
+    // --- #202: "You've used X for Y today" on the countdown screens ---
+
+    private val minute = OverlayBlockInfo.TODAY_USAGE_MIN_SHOWN_MS
+
+    @Test
+    fun `the used-today line names the app and the time in the overlay's duration format`() {
+        assertEquals("You've used Instagram for 25m today", OverlayBlockInfo.todayUsageLine("Instagram", 25 * minute)?.en())
+        assertEquals(
+            "You've used Instagram for 1h 12m today",
+            OverlayBlockInfo.todayUsageLine("Instagram", 72 * minute + 59_000L)?.en()
+        )
+        // Same formatter as the "X left today" line beside it, never a second spelling of a duration.
+        val ms = 3 * 60 * minute + 5 * minute
+        assertEquals("You've used Instagram for ${durationText(ms).en()} today", OverlayBlockInfo.todayUsageLine("Instagram", ms)?.en())
+    }
+
+    @Test
+    fun `under a minute there is no line, and a minute exactly is one`() {
+        assertNull(OverlayBlockInfo.todayUsageLine("Instagram", 0L)?.en())
+        assertNull(OverlayBlockInfo.todayUsageLine("Instagram", minute - 1)?.en())
+        assertEquals("You've used Instagram for 1m today", OverlayBlockInfo.todayUsageLine("Instagram", minute)?.en())
+    }
+
+    @Test
+    fun `no reading or no app name means no line, never a placeholder`() {
+        // null = not read for this block, or the read failed. Usage Access missing reads as 0 (above).
+        assertNull(OverlayBlockInfo.todayUsageLine("Instagram", null)?.en())
+        assertNull(OverlayBlockInfo.todayUsageLine(null, 30 * minute)?.en())
+        assertNull(OverlayBlockInfo.todayUsageLine(" ", 30 * minute)?.en())
+    }
+
+    /**
+     * Over EVERY mode, so a mode added later has to be placed on one side deliberately. A website
+     * block reads it too since #190 (its number is the site's own time, [usageSubject]).
+     */
+    @Test
+    fun `only the countdown screens read today's usage, and never for Nuke`() {
+        val countdowns = setOf(BlockMode.DELAY, BlockMode.HOLD, BlockMode.BREATHING, BlockMode.MIRROR)
+        BlockMode.values().forEach { mode ->
+            assertEquals("$mode", mode in countdowns, OverlayBlockInfo.readsTodayUsage(mode, nuke = false))
+            assertFalse("$mode nuked", OverlayBlockInfo.readsTodayUsage(mode, nuke = true))
+        }
+    }
+
+    // --- #190: the lines are about what the block is on ---
+
+    private val ig = "com.instagram.android"
+
+    @Test
+    fun `a feature block is about the feature and reads that feature's time in that app`() {
+        val subject = OverlayBlockInfo.usageSubject(
+            packageName = ig,
+            appLabel = "Instagram",
+            featureKey = "REELS",
+            featureLabel = "Instagram Reels",
+            webDomain = null
+        )
+        assertEquals("Instagram Reels", subject.label)
+        assertEquals(setOf(SurfaceKey.feature("REELS", ig)), subject.surfaces)
+        assertEquals(
+            "You've used Instagram Reels for 12m today",
+            OverlayBlockInfo.todayUsageLine(subject.label, 12 * minute)?.en()
+        )
+    }
+
+    /** The same key the service records under, so `www.` and `m.` read the one site's time. */
+    @Test
+    fun `a website block is about the site, normalised the way its time is recorded`() {
+        val subject = OverlayBlockInfo.usageSubject(
+            packageName = ig,
+            appLabel = "Instagram",
+            featureKey = null,
+            featureLabel = null,
+            webDomain = "www.instagram.com"
+        )
+        assertEquals("instagram.com", subject.label)
+        assertEquals(setOf(WebSessionKey.forDomain("instagram.com")), subject.surfaces)
+    }
+
+    @Test
+    fun `any other block is about the app and reads the app's whole time`() {
+        val plain = OverlayBlockInfo.usageSubject(ig, "Instagram", featureKey = null, featureLabel = null, webDomain = null)
+        assertEquals(OverlayBlockInfo.UsageSubject("Instagram", null), plain)
+        // A feature key we cannot name is not a subject we can name either.
+        assertEquals(
+            OverlayBlockInfo.UsageSubject("Instagram", null),
+            OverlayBlockInfo.usageSubject(ig, "Instagram", featureKey = "SOMETHING_NEW", featureLabel = null, webDomain = null)
+        )
+    }
+
+    @Test
+    fun `the left-today line names the surface only for a limit that counts only that surface`() {
+        assertEquals("12m left today", OverlayBlockInfo.leftTodayText(12 * minute, null).en())
+        assertEquals("12m left today on Instagram Reels", OverlayBlockInfo.leftTodayText(12 * minute, "Instagram Reels").en())
+        assertEquals("12m left today on youtube.com", OverlayBlockInfo.leftTodayText(12 * minute, "youtube.com").en())
+        assertEquals("12m left today", OverlayBlockInfo.leftTodayText(12 * minute, " ").en())
+        assertEquals("Daily limit reached", OverlayBlockInfo.limitReachedText(null).en())
+        assertEquals("Daily limit reached on Instagram Reels", OverlayBlockInfo.limitReachedText("Instagram Reels").en())
     }
 }

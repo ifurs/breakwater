@@ -1,7 +1,9 @@
 package com.astraedus.nudge.service
 
 import com.astraedus.nudge.MainDispatcherRule
+import com.astraedus.nudge.domain.health.GlobalEnabledProvider
 import com.astraedus.nudge.domain.logging.NudgeLog
+import com.astraedus.nudge.domain.usage.DailyBudget
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -24,7 +26,7 @@ class TimeRemainingHandlerTest {
     val mainDispatcherRule = MainDispatcherRule(testDispatcher)
 
     private lateinit var overlayManager: FakeOverlay
-    private lateinit var usageProvider: FakeUsageProvider
+    private lateinit var budgets: FakeBudgets
     private lateinit var globalEnabledProvider: FakeGlobalEnabledProvider
     private lateinit var counterCache: CounterCacheRefresher
     private lateinit var passthroughManager: PassthroughManager
@@ -35,7 +37,7 @@ class TimeRemainingHandlerTest {
     @Before
     fun setUp() {
         overlayManager = FakeOverlay()
-        usageProvider = FakeUsageProvider()
+        budgets = FakeBudgets()
         globalEnabledProvider = FakeGlobalEnabledProvider()
         counterCache = CounterCacheRefresher()
         passthroughManager = PassthroughManager()
@@ -44,10 +46,9 @@ class TimeRemainingHandlerTest {
 
         handler = TimeRemainingHandler(
             timeRemainingOverlayManager = overlayManager,
-            usageRepository = usageProvider,
+            budgets = budgets,
             preferences = globalEnabledProvider,
             counterCache = counterCache,
-            passthroughManager = passthroughManager,
             logger = NudgeLog.NoOp,
             serviceScope = testScope,
             onTimeLimitExceeded = { pkg, limit -> timeLimitExceededCalls.add(pkg to limit) }
@@ -128,7 +129,7 @@ class TimeRemainingHandlerTest {
     @Test
     fun `maybeUpdate respects 30s debounce`() {
         enablePackage("com.example.app", showTimeRemaining = true, dailyLimitMinutes = 60)
-        usageProvider.foregroundTimeMs = 10 * 60 * 1000L // 10 min used
+        budgets.foregroundTimeMs = 10 * 60 * 1000L // 10 min used
 
         // First call goes through
         handler.maybeUpdate("com.example.app")
@@ -136,7 +137,7 @@ class TimeRemainingHandlerTest {
         assertEquals(1, overlayManager.updateCount)
 
         // Second call immediately after -- debounced
-        usageProvider.foregroundTimeMs = 20 * 60 * 1000L
+        budgets.foregroundTimeMs = 20 * 60 * 1000L
         handler.maybeUpdate("com.example.app")
         testScope.advanceUntilIdle()
         assertEquals(1, overlayManager.updateCount) // unchanged
@@ -173,7 +174,7 @@ class TimeRemainingHandlerTest {
     @Test
     fun `maybeUpdate calculates remaining time correctly`() {
         enablePackage("com.example.app", showTimeRemaining = true, dailyLimitMinutes = 60)
-        usageProvider.foregroundTimeMs = 18 * 60 * 1000L // 18 min used -> 42 min remaining
+        budgets.foregroundTimeMs = 18 * 60 * 1000L // 18 min used -> 42 min remaining
 
         handler.maybeUpdate("com.example.app")
         testScope.advanceUntilIdle()
@@ -186,7 +187,7 @@ class TimeRemainingHandlerTest {
     @Test
     fun `maybeUpdate triggers time limit exceeded when usage exceeds limit`() {
         enablePackage("com.example.app", showTimeRemaining = true, dailyLimitMinutes = 30)
-        usageProvider.foregroundTimeMs = 31 * 60 * 1000L // 31 min used, limit 30
+        budgets.foregroundTimeMs = 31 * 60 * 1000L // 31 min used, limit 30
 
         handler.maybeUpdate("com.example.app")
         testScope.advanceUntilIdle()
@@ -207,7 +208,7 @@ class TimeRemainingHandlerTest {
     @Test
     fun `maybeUpdate hard-blocks a plain daily limit with no readout`() {
         enablePackage("com.example.app", showTimeRemaining = false, dailyLimitMinutes = 30)
-        usageProvider.foregroundTimeMs = 31 * 60 * 1000L
+        budgets.foregroundTimeMs = 31 * 60 * 1000L
 
         handler.maybeUpdate("com.example.app")
         testScope.advanceUntilIdle()
@@ -226,7 +227,7 @@ class TimeRemainingHandlerTest {
     @Test
     fun `enforcing a plain daily limit draws no readout`() {
         enablePackage("com.example.app", showTimeRemaining = false, dailyLimitMinutes = 30)
-        usageProvider.foregroundTimeMs = 31 * 60 * 1000L
+        budgets.foregroundTimeMs = 31 * 60 * 1000L
 
         handler.maybeUpdate("com.example.app")
         testScope.advanceUntilIdle()
@@ -239,7 +240,7 @@ class TimeRemainingHandlerTest {
     @Test
     fun `a plain daily limit with budget left blocks nothing`() {
         enablePackage("com.example.app", showTimeRemaining = false, dailyLimitMinutes = 60)
-        usageProvider.foregroundTimeMs = 18 * 60 * 1000L
+        budgets.foregroundTimeMs = 18 * 60 * 1000L
 
         handler.maybeUpdate("com.example.app")
         testScope.advanceUntilIdle()
@@ -256,7 +257,7 @@ class TimeRemainingHandlerTest {
             timeLimitExceededCalls.clear()
             handler.resetDebounce()
             enablePackage("com.example.app", showTimeRemaining, dailyLimitMinutes = null)
-            usageProvider.foregroundTimeMs = 99 * 60 * 1000L
+            budgets.foregroundTimeMs = 99 * 60 * 1000L
 
             handler.maybeUpdate("com.example.app")
             testScope.advanceUntilIdle()
@@ -269,32 +270,81 @@ class TimeRemainingHandlerTest {
     }
 
     /**
-     * THE GRANT, and it is the half a "completed delay" would otherwise defeat.
+     * THE GRANT IS NOT THE CLOCK'S TO DROP (#192).
      *
      * A finished delay / hold / breathing grants passthrough, and passthrough suppresses the EVENT
-     * path (`shouldSkipForegroundEvaluation`). Nothing on the clock path consults the grant -- so
-     * the budget is enforced through it, which is the behaviour -- but the grant must also be DROPPED
-     * as the block goes up, or the user walks straight back into the app they were just removed
-     * from and the block is cosmetic.
+     * path. The clock used to clear it on every tick past the budget, before anything decided
+     * whether a block would go up. A spent budget does not always block what is on screen (a
+     * browser's own rule blocks only its websites), so on a browser that revoked a finished website
+     * delay every 30 seconds on a page nothing blocks. The grant is now dropped by the service's
+     * `enforceExhaustedBudget`, right before the block it decides on
+     * (`SpentBudgetBrowserContractTest`), so it still cannot outlive the budget.
      */
     @Test
-    fun `a completed delay grant does not let a user outlive their budget`() {
+    fun `a spent budget reports to the service and leaves the grant to the block`() {
         enablePackage("com.example.app", showTimeRemaining = false, dailyLimitMinutes = 30)
-        usageProvider.foregroundTimeMs = 31 * 60 * 1000L
+        budgets.foregroundTimeMs = 31 * 60 * 1000L
         passthroughManager.grant("com.example.app")
-        assertTrue(
-            "precondition: the grant really is suppressing the event path",
-            passthroughManager.shouldSkipForegroundEvaluation("com.example.app")
-        )
 
         handler.maybeUpdate("com.example.app")
         testScope.advanceUntilIdle()
 
-        assertEquals("the tick-path block is not suppressed by an active grant", 1, timeLimitExceededCalls.size)
-        assertFalse(
-            "the grant must be gone, or the user re-enters the app the block just took them out of",
+        assertEquals("the tick-path report is not suppressed by an active grant", 1, timeLimitExceededCalls.size)
+        assertTrue(
+            "the clock decides nothing, so it must not revoke the grant itself",
             passthroughManager.shouldSkipForegroundEvaluation("com.example.app")
         )
+    }
+
+    // --- #190: the budget is the one that applies to what is on screen ---
+
+    /**
+     * Instagram with a limit narrowed to Reels, on the Home feed: the app HAS a limit (its cache
+     * entry says so, which is what keeps the clock running), but none applies to what is on screen.
+     * Nothing counts down and nothing is enforced, however much time the whole app has had today.
+     */
+    @Test
+    fun `no budget on screen enforces nothing and draws no readout`() {
+        enablePackage("com.instagram.android", showTimeRemaining = true, dailyLimitMinutes = 20)
+        budgets.onScreen = { null }
+
+        handler.maybeUpdate("com.instagram.android")
+        testScope.advanceUntilIdle()
+
+        assertTrue(timeLimitExceededCalls.isEmpty())
+        assertTrue("the readout is cleared, not left showing a stale number", overlayManager.updateCalledWithNulls)
+        assertEquals(0, overlayManager.updateCount)
+    }
+
+    /** On Reels: the readout and the report carry the narrowed budget, not the app's whole time. */
+    @Test
+    fun `the budget on screen is what is drawn and what is enforced`() {
+        enablePackage("com.instagram.android", showTimeRemaining = true, dailyLimitMinutes = 20)
+        budgets.onScreen = { DailyBudget(limitMinutes = 20, remainingMs = 5 * 60_000L, surfaceOnly = true) }
+
+        handler.maybeUpdate("com.instagram.android")
+        testScope.advanceUntilIdle()
+
+        assertEquals(5 * 60_000L, overlayManager.lastRemainingMs)
+        assertEquals(20, overlayManager.lastLimitMinutes)
+        assertTrue(timeLimitExceededCalls.isEmpty())
+
+        handler.resetDebounce()
+        budgets.onScreen = { DailyBudget(limitMinutes = 20, remainingMs = 0L, surfaceOnly = true) }
+        handler.maybeUpdate("com.instagram.android")
+        testScope.advanceUntilIdle()
+
+        assertEquals(listOf("com.instagram.android" to 20), timeLimitExceededCalls)
+    }
+
+    @Test
+    fun `a package with no limit never asks for a budget`() {
+        enablePackage("com.example.app", showTimeRemaining = true, dailyLimitMinutes = null)
+
+        handler.maybeUpdate("com.example.app")
+        testScope.advanceUntilIdle()
+
+        assertTrue(budgets.asked.isEmpty())
     }
 
     // --- resetDebounce ---
@@ -302,7 +352,7 @@ class TimeRemainingHandlerTest {
     @Test
     fun `resetDebounce clears the debounce timer`() {
         enablePackage("com.example.app", showTimeRemaining = true, dailyLimitMinutes = 60)
-        usageProvider.foregroundTimeMs = 10 * 60 * 1000L
+        budgets.foregroundTimeMs = 10 * 60 * 1000L
 
         // First call
         handler.maybeUpdate("com.example.app")
@@ -356,9 +406,26 @@ class TimeRemainingHandlerTest {
         }
     }
 
-    private class FakeUsageProvider : UsageProvider {
+    /**
+     * The budget on screen, as `EvaluateBlockUseCase.budgetOnScreen` answers it: by default a
+     * whole-app limit of the entry's minutes spent by [foregroundTimeMs]. [onScreen] replaces that
+     * answer outright (null: no limit applies to what is on screen).
+     */
+    private inner class FakeBudgets : DailyBudgetSource {
         var foregroundTimeMs: Long = 0L
-        override fun getDailyForegroundTimeMs(packageName: String): Long = foregroundTimeMs
+        var onScreen: ((String) -> DailyBudget?)? = null
+        val asked = mutableListOf<String>()
+
+        override suspend fun budgetFor(packageName: String): DailyBudget? {
+            asked += packageName
+            onScreen?.let { return it(packageName) }
+            val limit = counterCache.getEntry(packageName)?.dailyLimitMinutes ?: return null
+            return DailyBudget(
+                limitMinutes = limit,
+                remainingMs = (limit * 60_000L - foregroundTimeMs).coerceAtLeast(0L),
+                surfaceOnly = false
+            )
+        }
     }
 
     private class FakeGlobalEnabledProvider : GlobalEnabledProvider {

@@ -89,7 +89,7 @@ class NukeWiringContractTest {
         val browserAt = contentChanged.indexOf("webDomainDetector().isBrowser(packageName)")
         assertTrue("a nuked browser must not reach the URL-bar path first", nukeAt in 0 until browserAt)
 
-        val feature = body(service, "private fun detectAndEvaluateFeature(", "private fun maintainHostSurfaces(")
+        val feature = SourceScan.bodyOf(service, "private fun detectAndEvaluateFeature(")
         assertTrue(
             "feature detection must stand down for a nuked app, which the foreground path blocks whole",
             feature.trimStart().contains("if (isNukedNow(packageName)) return")
@@ -100,7 +100,7 @@ class NukeWiringContractTest {
     fun `turning Nuke on re-evaluates the app in front`() {
         val collector = service.substring(service.indexOf("nukeState.collect"))
         assertTrue(collector.contains("reevaluateForegroundForNuke("))
-        val reevaluate = body(service, "private fun reevaluateForegroundForNuke(", "override fun onAccessibilityEvent(")
+        val reevaluate = body(service, "private suspend fun reevaluateForegroundForNuke(", "override fun onAccessibilityEvent(")
         assertTrue("the debounce must be spent", reevaluate.contains("lastEvalTime = 0L"))
         assertTrue(reevaluate.contains("evaluateForegroundPackage(front)"))
     }
@@ -116,8 +116,14 @@ class NukeWiringContractTest {
 
     @Test
     fun `Nuke engages the OS escape-route guard`() {
-        val guard = body(service, "private fun maybeGuardSettingsEscape(", "private fun harvestWindowText(")
-        assertTrue(guard.contains("if (!strictModeEnabledCached && !nukeGuarding) return"))
+        val settingsEscape = code(read("com/astraedus/nudge/service/SettingsEscapeGuard.kt"))
+        val guard = SourceScan.bodyOf(settingsEscape, "fun maybeGuardSettingsEscape(")
+        assertTrue(guard.contains("val nukeGuarding = isNukeActive()"))
+        assertTrue(guard.contains("if (!isStrictModeEnabled() && !nukeGuarding) return"))
+        assertTrue(
+            "the guard's Nuke flag must be the service's cached Nuke state",
+            service.contains("isNukeActive = { nukeActiveCached }")
+        )
         assertTrue(guard.contains("putExtra(StrictModeGuardActivity.EXTRA_NUKE, nukeGuarding)"))
         assertTrue(guard.contains("NukeEmergencyCode.LENGTH"))
     }

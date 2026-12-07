@@ -78,4 +78,9 @@
     <string name="overlay_rule_nuke">Ядерний режим</string>
 
     <string name="overlay_mirror_still_want">Усе ще хочете цього?</string>
+    <string name="overlay_left_today_on">У %2$s сьогодні залишилось: %1$s</string>
+    <string name="overlay_daily_limit_reached_on">Денний ліміт для %1$s вичерпано</string>
+    <string name="overlay_used_today">Сьогодні ви провели в %1$s %2$s</string>
+    <string name="overlay_feature_instagram_explore">Instagram: Цікаве</string>
+    <string name="overlay_feature_tiktok_feed">Стрічка TikTok</string>
 </resources>

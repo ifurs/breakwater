@@ -312,18 +312,8 @@ fun UnifiedAppConfigContent(
                             style = MaterialTheme.typography.titleSmall,
                             fontWeight = FontWeight.Medium
                         )
-                        InfoButton(
-                            // Honest about the one direction that does not work rather than letting
-                            // the budget silently never count web time. The reverse DOES work and is
-                            // worth saying: spending the budget in the app closes the website too.
-                            stringResource(
-                                if (state.webDomainEnabled) {
-                                    R.string.config_daily_limit_info_web
-                                } else {
-                                    R.string.config_daily_limit_info
-                                }
-                            )
-                        )
+                        // What the limit counts and blocks depends on the rest of the screen (#190).
+                        InfoButton(state.dailyLimitInfo.asString())
                     }
                     Switch(
                         checked = state.dailyLimitEnabled,

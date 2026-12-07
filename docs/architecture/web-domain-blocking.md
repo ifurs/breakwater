@@ -59,11 +59,13 @@ The flow, in `evaluateBrowser(browserPackage, grantAlive)`:
    an app: `handleDecision(decision, browser)` with no website, so the confrontation, the grant and
    the walk-away are the app's, and any web session's clock is ended (`endWebSession`). The overlay
    reads "Rule: <group name>".
-   The editor says the same: for a browser (`UnifiedAppConfigState.isBrowser`, the very list the
-   service routes with, `WebDomainDetector.isBrowserPackage`) App config does not offer "Block the
+   The editor says the same: for a browser (`UnifiedAppConfigState.isBrowser`, set by the view model from the
+   device's browser list, `EssentialPackages.browsers()`, the list the engine's daily limits use too, #190) App config does not offer "Block the
    whole app" / "Opening X triggers the block below"; it reads "Block websites with one mode", the
    mode applies to the "Block on web too" list, and the subtitle points to a group for blocking the
-   whole browser (`BrowserWholeAppSectionTest`). The stored rule is unchanged.
+   whole browser (`BrowserWholeAppSectionTest`). The stored rule is unchanged. Its Daily Time Limit info
+   (`UnifiedAppConfigState.dailyLimitInfo`, `DailyLimitInfoTest`) says what #190/#193 enforce: a browser's
+   limit counts only time on the listed websites and blocks only them.
 4. Otherwise (Allow) the website path runs exactly as before, so a site rule still applies inside a
    browser the group let through.
 
@@ -94,8 +96,12 @@ anyway.
 Known edges, accepted:
 
 - A Custom Tab runs in its browser's package, so it is blocked too while that browser is covered.
-- `enforceExhaustedBudget` still evaluates a browser with its direct rules (the counter cache holds
-  direct rules only), unchanged by 5.5.
+- ~~`enforceExhaustedBudget` still evaluates a browser with its direct rules~~ **Fixed in 1.31.3
+  (#192).** In practice a spent daily limit on a browser's own rule hard-blocked the whole browser
+  on any site. The clock now re-derives a browser through `EvaluateBlockUseCase.evaluateSpentBudget`,
+  the same routing as `evaluateBrowser` (group rules as an app, then the site on screen), so only
+  the rule's own sites are blocked. The limit is still spent by ALL of the browser's time
+  (`docs/BACKLOG.md`, "Per-domain web time is not measured").
 - While a covered browser is allowed, site 2 runs one in-memory app evaluation per 2 s debounce.
 
 Tests: `WholeAppCoverageTest` (L1, every condition), `PassthroughWholeAxisTest` (L1),
@@ -227,11 +233,26 @@ and `instagram.com` are one session rather than two.
   cooldown gets, keyed by domain.
 - **Deliberately NOT carried across to the web**: the interaction counter and the interaction-based
   auto-kick (tap/scroll events arrive carrying the *browser's* package, so they cannot be attributed to
-  a site), and the time-remaining overlay (it needs a DAILY web total, which does not exist, see
-  below). Neither is silently half-wired: `webEntriesFor` sets both flags false and
-  `CounterCacheWebEntriesTest` pins that.
+  a site). It is not silently half-wired: `webEntriesFor` sets the counter flag false and
+  `CounterCacheWebEntriesTest` pins that. The time-remaining line DOES carry across since #190, because
+  a daily web total now exists (below).
 
-### The daily budget on a web rule, one direction works, and the other is a BACKLOG feature
+### The daily budget on a web rule (#190: both directions work)
+
+**Since #190 web time spends a budget.** The browser path records time per website (`web:<domain>`,
+the same key as the session clock) into `surface_usage` while that website is in the URL bar, and
+only for websites some enabled rule names. A rule's daily limit then counts:
+
+- a rule set directly on a browser: only the time on its websites. Spent, those websites are blocked
+  for the rest of the day and the rest of the browser stays open;
+- an app rule with websites: the app's time PLUS the time on its websites, one budget for both.
+
+`CounterCacheRefresher.webEntriesFor` gives a website with a daily limit an entry of its own, so the
+30-second web tick checks the budget while the site stays open and the block lands mid-visit. The
+mechanism, the recorder and its crash bound: "Daily limits count only what they target, #190" in
+`counter-overlay-and-autokick.md`. The text below is the pre-#190 history.
+
+#### Before #190
 
 `dailyUsageMs(trackingPackage)` is the **app's** UsageStatsManager foreground time, so browsing
 instagram.com adds nothing to it. That is not fixable here and is deliberately not half-fixed:

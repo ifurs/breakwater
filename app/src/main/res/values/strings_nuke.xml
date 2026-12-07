@@ -137,4 +137,21 @@
         <item quantity="other">Your code is locked for %1$d more hours. Scan again after that.</item>
     </plurals>
     <string name="nuke_timer_refusal_hours_minutes">Your code is locked for %1$d h %2$d min more. Scan again after that.</string>
+    <string name="nuke_timer_custom_label">Custom</string>
+    <string name="nuke_timer_bound_text">Up to 7 days</string>
+    <plurals name="nuke_timer_days">
+        <item quantity="one">%1$d day</item>
+        <item quantity="other">%1$d days</item>
+    </plurals>
+    <plurals name="nuke_timer_refusal_days">
+        <item quantity="one">Your code is locked for %1$d more day. Scan again after that.</item>
+        <item quantity="other">Your code is locked for %1$d more days. Scan again after that.</item>
+    </plurals>
+    <plurals name="nuke_timer_refusal_days_hours">
+        <item quantity="one">Your code is locked for %1$d day %2$d h more. Scan again after that.</item>
+        <item quantity="other">Your code is locked for %1$d days %2$d h more. Scan again after that.</item>
+    </plurals>
+    <string name="nuke_timer_custom_set">Set</string>
+    <string name="nuke_timer_custom_hours">Hours</string>
+    <string name="nuke_timer_custom_minutes">Minutes</string>
 </resources>

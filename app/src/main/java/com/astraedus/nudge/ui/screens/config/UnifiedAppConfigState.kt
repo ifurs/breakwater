@@ -3,10 +3,11 @@ package com.astraedus.nudge.ui.screens.config
 import androidx.annotation.StringRes
 import androidx.compose.runtime.Immutable
 import com.astraedus.nudge.R
+import com.astraedus.nudge.domain.apps.SupportedApps
+import com.astraedus.nudge.domain.text.UiText
 import com.astraedus.nudge.domain.model.BlockMode
 import com.astraedus.nudge.domain.model.FeatureMode
 import com.astraedus.nudge.domain.surfaces.PlatformSurfacesRegistry
-import com.astraedus.nudge.service.WebDomainDetector
 
 @Immutable
 data class FeatureOverride(
@@ -36,6 +37,12 @@ data class UnifiedAppConfigState(
     val showCounter: Boolean = true,
     val showTimeRemaining: Boolean = false,
     val grayscale: Boolean = false,
+
+    /**
+     * On the device's browser list. A browser's own rule is websites-only (its daily limit counts
+     * and blocks only its websites, #190), which [dailyLimitInfo] has to say.
+     */
+    val isBrowser: Boolean = false,
 
     // Web domain blocking
     val webDomainEnabled: Boolean = false,
@@ -131,15 +138,6 @@ data class UnifiedAppConfigState(
 ) {
     val supportsFeatures: Boolean get() = availableFeatures.isNotEmpty()
 
-    /**
-     * Whether this package is a browser, by the SAME list the service routes with
-     * ([WebDomainDetector.isBrowserPackage]). A direct rule on a browser never blocks the browser
-     * itself, only the websites listed under "Block on web too" (spec follow-up F5; blocking the
-     * whole browser needs a group or All apps rule), so the "Default Behavior" section must not
-     * claim that opening the app triggers the block.
-     */
-    val isBrowser: Boolean get() = WebDomainDetector.isBrowserPackage(packageName)
-
     /** Title of the switch that turns the app-level mode on or off. */
     @get:StringRes
     val wholeAppTitleRes: Int
@@ -208,6 +206,40 @@ data class UnifiedAppConfigState(
         }
 
     /**
+     * The Daily Time Limit info text: what the limit counts and what it blocks once spent, the same
+     * cases `LimitScope.of` decides (#190), so the editor never promises a different limit from the
+     * one enforced. Read off what this screen saves: a feature turned on is a feature override with
+     * a mode ([FeatureMode.toBlockMode] non-null), the only overrides written as rules.
+     */
+    val dailyLimitInfo: UiText
+        get() {
+            val counts = UiText.of(
+                when {
+                    isBrowser -> if (webDomainEnabled) {
+                        R.string.config_limit_counts_browser_sites
+                    } else {
+                        R.string.config_limit_counts_browser_none
+                    }
+                    !blocksWholeApp && featureOverrides.values.any { it.mode.toBlockMode() != null } ->
+                        R.string.config_limit_counts_features
+                    else -> R.string.config_limit_counts_app
+                }
+            )
+            val rightAway = !(isBrowser && !webDomainEnabled)
+            val body = if (rightAway) {
+                UiText.Joined(listOf(counts, UiText.of(R.string.config_limit_right_away)), " ")
+            } else {
+                counts
+            }
+            val first = UiText.Joined(listOf(UiText.of(R.string.config_limit_intro), body), "\n\n")
+            return if (webDomainEnabled && !isBrowser) {
+                UiText.Joined(listOf(first, UiText.of(R.string.config_limit_websites_too)), "\n\n")
+            } else {
+                first
+            }
+        }
+
+    /**
      * The string resource naming that control. A HOLD rule's seconds are not a countdown the user watches, they
      * are how long a thumb has to stay down, and "Delay Duration" over a hold picker reads as a
      * second, separate wait.
@@ -251,31 +283,16 @@ data class UnifiedAppConfigState(
         }
 
     companion object {
-        val FEATURES_BY_PACKAGE: Map<String, List<FeatureInfo>> = mapOf(
-            "com.instagram.android" to listOf(
-                FeatureInfo("REELS", "Reels"),
-                FeatureInfo("EXPLORE", "Explore")
-            ),
-            "com.google.android.youtube" to listOf(
-                FeatureInfo("SHORTS", "Shorts")
-            ),
-            "com.zhiliaoapp.musically" to listOf(
-                FeatureInfo("TIKTOK_FEED", "Feed")
-            ),
-            "com.ss.android.ugc.trill" to listOf(
-                FeatureInfo("TIKTOK_FEED", "Feed")
-            )
-        )
+        /** The features a rule for each supported app can target. Derived from [SupportedApps]. */
+        val FEATURES_BY_PACKAGE: Map<String, List<FeatureInfo>> = SupportedApps.all.associate { app ->
+            app.packageName to app.features.map { FeatureInfo(it.key, it.shortLabel) }
+        }
 
         /**
          * Default web domains for common social apps.
          * Used to auto-populate when "Block on web too" is toggled on.
          */
-        val DEFAULT_WEB_DOMAINS: Map<String, String> = mapOf(
-            "com.instagram.android" to "instagram.com,www.instagram.com",
-            "com.google.android.youtube" to "youtube.com,www.youtube.com,m.youtube.com",
-            "com.zhiliaoapp.musically" to "tiktok.com,www.tiktok.com",
-            "com.ss.android.ugc.trill" to "tiktok.com,www.tiktok.com"
-        )
+        val DEFAULT_WEB_DOMAINS: Map<String, String> =
+            SupportedApps.all.associate { it.packageName to it.defaultWebDomains }
     }
 }

@@ -13,6 +13,33 @@
 # Usage: scripts/emulator-smoke.sh <debug-apk>
 # Env:   SMOKE_OUT   artifact dir (default emulator-smoke-out)
 #        EMU_T0      epoch seconds taken just before the emulator step started (boot-time metric)
+#        SMOKE_CASE  block (default): the Hard-block smoke below.
+#                    redirect-lookup: the ONE targeted case for the moto g32 block-screen ANR (two
+#                    Play ANRs, 1.31.0/1.31.2): a category-group rule + a saved redirect app, the
+#                    installed-apps listing made SEAM_DELAY_MS slow by the debug-only seam
+#                    (src/debug/.../RedirectLookupDebugReceiver.kt), then the block screen must be
+#                    drawn within FIRST_FRAME_BUDGET_MS of the block decision, BEFORE the slow
+#                    lookup finishes, with no ANR, and the bubble must fill in afterwards. On code
+#                    that waits for the lookup on the main thread it fails, and says why.
+#                    monitor-start-stop: the ONE targeted case for the first-launch
+#                    ForegroundServiceDidNotStartInTimeException (CI run 46645535390): the debug-only
+#                    seam (src/debug/.../MonitorStartStopDebugReceiver.kt) calls the production
+#                    NudgeMonitorService.start then .stop in one main-thread turn, START_STOP_ROUNDS
+#                    times, with Nudge in front on its onboarding screen. Passes when the app never
+#                    crashes, the platform never brings the service down while it is still owed a
+#                    startForeground, the process is the same one afterwards, and the monitor is NOT
+#                    running at the end (the stop was honoured). On code where stop() is a bare
+#                    stopService it crashes on the first round, and the case says so.
+#                    window-read-stall: the ONE targeted case for K021 (Play ANR e54cdce48146 + crash
+#                    d8241f2d6ddc, 1.33.1, Android 12): the debug-only seam
+#                    (src/debug/.../WindowReadStallDebugReceiver.kt) makes the first-unlock
+#                    re-evaluation's active-window read STALL_MS slow (a busy system_server after a
+#                    boot), moves the first-unlock stamp through the production preference, and once
+#                    the stalled read has begun calls the production NudgeMonitorService.start. Passes
+#                    when the main looper and the monitor's startForeground both answer within
+#                    STALL_BUDGET_MS of that start, the re-evaluation still completes, and the process
+#                    lives. On code that reads the window on the main thread both clocks are about
+#                    STALL_MS, and the case says so.
 #
 # Oracle (same philosophy as device-qa.sh, see docs/TESTING.md L6):
 #   · `dumpsys accessibility`  -> the service is BOUND, not merely enabled in settings
@@ -30,6 +57,20 @@ mkdir -p "$OUT"
 LOGCAT="${OUT}/logcat.txt"
 FIXTURE_DEVICE_PATH="/sdcard/Download/nudge-smoke-rules.json"
 T_START="$(date +%s)"
+CASE="${SMOKE_CASE:-block}"
+case "$CASE" in block|redirect-lookup|monitor-start-stop|window-read-stall) ;; *) echo "unknown SMOKE_CASE '${CASE}'" >&2; exit 2 ;; esac
+# redirect-lookup: how slow the installed-apps listing is made, and how late the first frame may be.
+# 5000 ms is the platform's input-dispatch ANR limit: a block screen later than that is an ANR-class
+# freeze on a real phone. The seam is twice that, so code that waits for the lookup cannot squeeze
+# under the budget by luck.
+SEAM_DELAY_MS="${SEAM_DELAY_MS:-10000}"
+FIRST_FRAME_BUDGET_MS="${FIRST_FRAME_BUDGET_MS:-5000}"
+# window-read-stall: how long the stalled window read sleeps, and how late the main looper / the
+# monitor's startForeground may answer a start made while it sleeps. The stall stays under every API
+# level's startForeground deadline, so code that reads on the main thread fails on the clocks (late by
+# about the stall), not on a crash that would take the seam's own result line with it.
+STALL_MS="${STALL_MS:-4000}"
+STALL_BUDGET_MS="${STALL_BUDGET_MS:-1500}"
 
 log() { printf '[smoke %s] %s\n' "$(date +%H:%M:%S)" "$*"; }
 
@@ -46,6 +87,7 @@ fail() {
   evidence "fail"
   echo "RESULT=fail" >"${OUT}/result.env"
   echo "REASON=$*" >>"${OUT}/result.env"
+  cat "${OUT}/timings-fail.env" >>"${OUT}/result.env" 2>/dev/null || true
   adb shell dumpsys accessibility >"${OUT}/dumpsys-accessibility.txt" 2>&1 || true
   adb shell dumpsys activity activities >"${OUT}/dumpsys-activities.txt" 2>&1 || true
   exit 1
@@ -56,6 +98,7 @@ adb wait-for-device
 until [[ "$(adb shell getprop sys.boot_completed | tr -d '\r')" == "1" ]]; do sleep 2; done
 SDK="$(adb shell getprop ro.build.version.sdk | tr -d '\r')"
 BOOT_S=$(( T_START - ${EMU_T0:-$T_START} ))
+log "case: ${CASE}"
 log "device ready: API ${SDK}, ${BOOT_S}s from emulator step start (includes image download + AVD create)"
 
 adb logcat -c
@@ -143,20 +186,107 @@ tap_text() { # text [timeout] [scroll=0|1] — locate+tap on ONE snapshot (the t
   fail "cannot tap '$1': not on screen within ${2:-20}s"
 }
 
+# ── 3b. monitor-start-stop: the first-launch FGS crash, made deterministic (SMOKE_CASE=monitor-start-stop) ──
+# Nudge is brought to the front first (onboarding welcome, exactly the state of the CI crash), so the
+# start is a foreground start on every API level and only the stop can make it fail. Oracle: logcat
+# (the seam's own lines, the platform's "Bringing down service while still waiting for start
+# foreground", any FATAL for our process), `pidof`, and `dumpsys activity services`.
+if [[ "$CASE" == monitor-start-stop ]]; then
+  ROUNDS="${START_STOP_ROUNDS:-3}"
+  SEAM_ACTION="dev.astraedus.nudge.debug.MONITOR_START_STOP"
+  SEAM_COMPONENT="$(adb shell dumpsys package "$APP_ID" | tr -d '\r' |
+    grep -A3 "${SEAM_ACTION}:" | grep -o "${APP_ID}/[A-Za-z0-9_.]*" | head -1)"
+  [[ -n "$SEAM_COMPONENT" ]] || fail "no receiver for ${SEAM_ACTION} in ${APP_ID} (not a debug build?)"
+  # The service class as the installed package registers it, for the dumpsys check (no retyped name).
+  MONITOR_CLASS="NudgeMonitorService"
+
+  adb shell monkey -p "$APP_ID" -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1
+  wait_text "Mindful app usage through gentle friction" 45 || fail "onboarding welcome never appeared"
+  sleep 5 # let the launch's own monitor traffic (MainActivity sync, the watchdog's first check) settle
+  PID0="$(adb shell pidof "$APP_ID" | tr -d '\r')"
+  [[ -n "$PID0" ]] || fail "no ${APP_ID} process after launch"
+  log "app in front on onboarding, pid ${PID0}; firing ${ROUNDS} start-then-stop rounds"
+  MARK=$(( $(wc -l <"$LOGCAT") + 1 ))
+
+  fired=0
+  for ((r = 1; r <= ROUNDS; r++)); do
+    res=""
+    for ((i = 0; i < 10; i++)); do
+      res="$(adb shell am broadcast -a "$SEAM_ACTION" -n "$SEAM_COMPONENT" --ei round "$r" | tr -d '\r')"
+      printf '%s\n' "$res" >>"${OUT}/seam-rounds.txt"
+      grep -q "fired round=${r} " <<<"$res" && break
+      # A crashed process answers nothing: stop retrying and let the judge say why.
+      [[ -z "$(adb shell pidof "$APP_ID" | tr -d '\r')" ]] && break
+      sleep 2 # "skipped": the monitor was running (a start would return early, proving nothing); the seam stopped it
+    done
+    grep -q "fired round=${r} start=true " <<<"$res" && fired=$((fired + 1))
+    sleep 4
+  done
+  sleep 4
+  tail -n +"$MARK" "$LOGCAT" >"${OUT}/case-logcat.txt"
+  PID1="$(adb shell pidof "$APP_ID" | tr -d '\r')"
+  adb shell dumpsys activity services "$APP_ID" | tr -d '\r' >"${OUT}/dumpsys-services.txt" 2>&1
+
+  reasons=()
+  fatal="$(grep -A2 'FATAL EXCEPTION' "${OUT}/case-logcat.txt" | grep -m1 -F "Process: ${APP_ID}")"
+  fgs_crash="$(grep -m1 -E 'ForegroundServiceDidNotStartInTimeException|did not then call Service\.startForeground' "${OUT}/case-logcat.txt")"
+  bring_down="$(grep -m1 -F 'Bringing down service while still waiting for start foreground' "${OUT}/case-logcat.txt" | grep -F "${APP_ID}/")"
+  [[ -n "$fgs_crash" ]] && reasons+=("the start-then-stop crashed the app: ${fgs_crash:0:220}")
+  [[ -n "$fatal" && -z "$fgs_crash" ]] && reasons+=("FATAL EXCEPTION in ${APP_ID}: $(grep -A3 'FATAL EXCEPTION' "${OUT}/case-logcat.txt" | sed -n 4p | cut -c1-200)")
+  [[ -n "$bring_down" ]] && reasons+=("the platform brought the monitor down while it still owed startForeground (a stop reached it before onStartCommand)")
+  [[ "$PID1" == "$PID0" ]] || reasons+=("process changed: pid ${PID0} before, '${PID1}' after (it died)")
+  if grep -q "$MONITOR_CLASS" "${OUT}/dumpsys-services.txt"; then
+    reasons+=("the monitor is still running after the last stop: the stop was lost")
+  fi
+  (( fired == ROUNDS )) || reasons+=("vacuous or interrupted: ${fired} of ${ROUNDS} rounds fired start=true (see seam-rounds.txt)")
+
+  {
+    echo "ROUNDS_FIRED=${fired}"
+    echo "DEFERRED_STOPS=$(grep -c 'monitor stop deferred: a start is pending' "${OUT}/case-logcat.txt")"
+    echo "SELF_STOPS=$(grep -c 'monitor stopping: a stop arrived while this start was pending' "${OUT}/case-logcat.txt")"
+    echo "BRING_DOWN_LINES=$(grep -c 'Bringing down service while still waiting for start foreground' "${OUT}/case-logcat.txt")"
+    echo "CRASH_LINES=$(grep -cE 'ForegroundServiceDidNotStartInTimeException' "${OUT}/case-logcat.txt")"
+  } >"${OUT}/timings.env"
+  cat "${OUT}/timings.env"
+  if (( ${#reasons[@]} > 0 )); then
+    cp "${OUT}/timings.env" "${OUT}/timings-fail.env"
+    fail "$(IFS=';'; echo "${reasons[*]}")"
+  fi
+  TOTAL_S=$(( $(date +%s) - T_START ))
+  {
+    echo "RESULT=pass"
+    echo "CASE=${CASE}"
+    echo "API=${SDK}"
+    echo "BOOT_S=${BOOT_S}"
+    echo "SMOKE_S=${TOTAL_S}"
+    cat "${OUT}/timings.env"
+  } >"${OUT}/result.env"
+  log "PASS monitor-start-stop (API ${SDK}): $(paste -sd ' ' "${OUT}/timings.env")"
+  exit 0
+fi
+
 # ── 4. seed the Hard-block rule through the real import path ───────────────────
 # No control channel exists yet (a sibling lane is building the qa receiver; switch to it then).
 # Until then: the same onboarding + Settings > Import backup walk as .maestro/nudge-setup.yaml,
 # driven with uiautomator instead of Maestro. Done BEFORE the a11y service is enabled so nothing
 # is blocking while the UI is driven.
-python3 - "$TARGET" >"${OUT}/rules.json" <<'PYEOF'
+# redirect-lookup adds ONE enabled rule on a group that checks a category (Games: none on these
+# images, so it blocks nothing here). That is what makes the redirect lookup list every installed
+# app (RedirectAppRepository.excluded -> DeviceGroupMembers.of), as on the moto g32.
+python3 - "$TARGET" "$CASE" >"${OUT}/rules.json" <<'PYEOF'
 import json, sys
-rule = {"packageName": sys.argv[1], "groupName": None, "mode": "HARD_BLOCK", "delaySeconds": 15,
-        "dailyLimitMinutes": None, "enabled": True, "scheduleDays": None, "scheduleStartMinute": None,
-        "scheduleEndMinute": None, "inAppFeatures": None, "grayscale": False, "showCounter": False,
-        "autoKickAfter": None, "showTimeRemaining": False, "autoKickCooldownSeconds": 60,
-        "webDomains": None, "autoKickAfterMinutes": None, "webBlockMode": None, "tabVanish": False,
-        "followingSteer": False}
-print(json.dumps({"version": 1, "exportedAt": 1759000000000, "rules": [rule], "groups": [], "history": []}))
+def rule(package, group):
+    return {"packageName": package, "groupName": group, "mode": "HARD_BLOCK", "delaySeconds": 15,
+            "dailyLimitMinutes": None, "enabled": True, "scheduleDays": None, "scheduleStartMinute": None,
+            "scheduleEndMinute": None, "inAppFeatures": None, "grayscale": False, "showCounter": False,
+            "autoKickAfter": None, "showTimeRemaining": False, "autoKickCooldownSeconds": 60,
+            "webDomains": None, "autoKickAfterMinutes": None, "webBlockMode": None, "tabVanish": False,
+            "followingSteer": False}
+rules, groups = [rule(sys.argv[1], None)], []
+if sys.argv[2] == "redirect-lookup":
+    groups.append({"name": "Smoke games", "members": [], "categories": ["GAME"], "includes": [], "excluded": []})
+    rules.append(rule(None, "Smoke games"))
+print(json.dumps({"version": 1, "exportedAt": 1759000000000, "rules": rules, "groups": groups, "history": []}))
 PYEOF
 adb push "${OUT}/rules.json" "$FIXTURE_DEVICE_PATH" >/dev/null
 adb shell am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d "file://${FIXTURE_DEVICE_PATH}" >/dev/null 2>&1
@@ -212,6 +342,251 @@ for attempt in 1 2 3; do
 done
 (( bound == 1 )) || fail "accessibility service never reached 'Bound services' in dumpsys accessibility"
 log "accessibility service bound"
+
+# ── 6c. window-read-stall: K021, the main thread parked in rootInActiveWindow (SMOKE_CASE=window-read-stall) ──
+# Replaces step 6 for this case. The accessibility service is bound (step 5) and the launcher is in
+# front, so the first-unlock re-evaluation reads a real, non-Nudge window and goes on to evaluate it.
+# Oracle: logcat. The seam's own lines (tag WindowReadStallSeam: stall begin/end with the thread that
+# made the read, and one `result` line with the two clocks), the service's re-evaluation line, and any
+# FATAL / ANR / startForeground failure for our process; plus `pidof` before and after.
+if [[ "$CASE" == window-read-stall ]]; then
+  SEAM_ACTION="dev.astraedus.nudge.debug.WINDOW_READ_STALL"
+  SEAM_COMPONENT="$(adb shell dumpsys package "$APP_ID" | tr -d '\r' |
+    grep -A3 "${SEAM_ACTION}:" | grep -o "${APP_ID}/[A-Za-z0-9_.]*" | head -1)"
+  [[ -n "$SEAM_COMPONENT" ]] || fail "no receiver for ${SEAM_ACTION} in ${APP_ID} (not a debug build?)"
+
+  adb shell input keyevent KEYCODE_HOME; sleep 4
+  PID0="$(adb shell pidof "$APP_ID" | tr -d '\r')"
+  [[ -n "$PID0" ]] || fail "no ${APP_ID} process before the case"
+  MARK=$(( $(wc -l <"$LOGCAT") + 1 ))
+  log "launcher in front, pid ${PID0}; stalling the first-unlock window read ${STALL_MS}ms"
+  adb shell am broadcast -a "$SEAM_ACTION" -n "$SEAM_COMPONENT" --el stall_ms "$STALL_MS" \
+    >"${OUT}/seam-broadcast.txt" 2>&1
+  for ((i = 0; i < 60; i++)); do
+    tail -n +"$MARK" "$LOGCAT" | grep -q 'WindowReadStallSeam.*result ' && break
+    [[ -z "$(adb shell pidof "$APP_ID" | tr -d '\r')" ]] && break
+    sleep 1
+  done
+  sleep 4 # the re-evaluation finishes after the stalled read returns
+  tail -n +"$MARK" "$LOGCAT" >"${OUT}/case-logcat.txt"
+  PID1="$(adb shell pidof "$APP_ID" | tr -d '\r')"
+
+  result="$(grep -m1 'WindowReadStallSeam.*result ' "${OUT}/case-logcat.txt" | sed 's/.*result //')"
+  field() { sed -n "s/.*\b$1=\([^ ]*\).*/\1/p" <<<"$result"; }
+  stall_thread="$(field stall_thread)"; main_ms="$(field main_ms)"; fg_ms="$(field foreground_ms)"
+  started="$(field start)"
+  stall_begin="$(grep -m1 'WindowReadStallSeam.*stall begin' "${OUT}/case-logcat.txt")"
+  reeval="$(grep -m1 -E 'first-unlock stamp moved, re-evaluating package=|window read superseded by a window event' "${OUT}/case-logcat.txt")"
+
+  reasons=()
+  fatal="$(grep -A2 'FATAL EXCEPTION' "${OUT}/case-logcat.txt" | grep -m1 -F "Process: ${APP_ID}")"
+  fgs="$(grep -m1 -E 'ForegroundServiceDidNotStartInTimeException|did not then call Service\.startForeground' "${OUT}/case-logcat.txt")"
+  anr="$(grep -m1 -E "ANR in ${APP_ID}|Application Not Responding: ${APP_ID}" "${OUT}/case-logcat.txt")"
+  if [[ -z "$result" ]]; then
+    reasons+=("the seam never reported a result (process gone? see case-logcat.txt)")
+  elif [[ "$result" != fired* ]]; then
+    reasons+=("vacuous: the seam did not fire: ${result:0:200}")
+  else
+    [[ -n "$stall_begin" ]] || reasons+=("vacuous: no 'stall begin' line, the read was never stalled")
+    [[ "$started" == true ]] || reasons+=("vacuous: NudgeMonitorService.start returned ${started:-nothing}")
+    if [[ -z "$main_ms" || "$main_ms" -lt 0 || "$main_ms" -gt "$STALL_BUDGET_MS" ]]; then
+      reasons+=("the main looper was blocked by the stalled window read: a runnable posted at the start ran +${main_ms}ms later (budget ${STALL_BUDGET_MS}ms, stall ${STALL_MS}ms on thread ${stall_thread})")
+    fi
+    if [[ -z "$fg_ms" || "$fg_ms" -lt 0 || "$fg_ms" -gt "$STALL_BUDGET_MS" ]]; then
+      reasons+=("NudgeMonitorService reached startForeground +${fg_ms}ms after its start (budget ${STALL_BUDGET_MS}ms): onStartCommand was queued behind the stalled read on thread ${stall_thread}")
+    fi
+    [[ -n "$reeval" ]] || reasons+=("the first-unlock re-evaluation never completed after the stalled read (no re-evaluating/superseded line)")
+  fi
+  [[ -n "$fgs" ]] && reasons+=("startForeground deadline missed: ${fgs:0:220}")
+  [[ -n "$fatal" && -z "$fgs" ]] && reasons+=("FATAL EXCEPTION in ${APP_ID}")
+  [[ -n "$anr" ]] && reasons+=("ANR for ${APP_ID}: ${anr:0:200}")
+  [[ "$PID1" == "$PID0" ]] || reasons+=("process changed: pid ${PID0} before, '${PID1}' after (it died)")
+
+  {
+    echo "STALL_MS=${STALL_MS}"
+    echo "STALL_THREAD=${stall_thread}"
+    echo "MAIN_MS=${main_ms}"
+    echo "FOREGROUND_MS=${fg_ms}"
+    echo "REEVAL_LINE=$(cut -c1-160 <<<"$reeval")"
+  } >"${OUT}/timings.env"
+  cat "${OUT}/timings.env"
+  if (( ${#reasons[@]} > 0 )); then
+    cp "${OUT}/timings.env" "${OUT}/timings-fail.env"
+    fail "$(IFS=';'; echo "${reasons[*]}")"
+  fi
+  TOTAL_S=$(( $(date +%s) - T_START ))
+  {
+    echo "RESULT=pass"
+    echo "CASE=${CASE}"
+    echo "API=${SDK}"
+    echo "BOOT_S=${BOOT_S}"
+    echo "SMOKE_S=${TOTAL_S}"
+    cat "${OUT}/timings.env"
+  } >"${OUT}/result.env"
+  log "PASS window-read-stall (API ${SDK}): $(paste -sd ' ' "${OUT}/timings.env")"
+  exit 0
+fi
+
+# ── 6b. redirect-lookup: the targeted case for the block-screen ANR (SMOKE_CASE=redirect-lookup) ──
+# Replaces step 6 for this case. Everything but the installed-apps listing is the production path:
+# the engine decides, the service launches BlockOverlayActivity, render() asks
+# RedirectAppRepository.current(), which lists every installed app because a rule's group checks a
+# category. The seam only makes that listing slow (and logs when the screen is drawn).
+#
+# Oracle: logcat, one clock. The block decision line, the seam's "launcherApps start/end", the
+# overlay's "first-draw" (app-side: the platform marks an activity resumed when it SCHEDULES the
+# resume, so `dumpsys activity` cannot tell a screen stuck in onCreate from a drawn one), and this
+# script's own markers (`log -t RedirectLookupCase`) for what the UI dump showed and when.
+cat >"${OUT}/judge.py" <<'PYEOF'
+"""Judge the redirect-lookup case from logcat. Prints KEY=VALUE lines; FAIL_n lines are failures."""
+import re, sys
+from datetime import datetime
+path, want, app_id, budget, label = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4]), sys.argv[5]
+TS = re.compile(r"^(\d\d-\d\d \d\d:\d\d:\d\d\.\d{3})")
+lines = []
+for raw in open(path, encoding="utf-8", errors="replace"):
+    m = TS.match(raw)
+    if m:
+        t = datetime.strptime("2000-" + m.group(1), "%Y-%m-%d %H:%M:%S.%f")
+        lines.append((t, raw.rstrip("\n")))
+def first(*needles, after=None):
+    for t, l in lines:
+        if all(n in l for n in needles) and (after is None or t >= after):
+            return t
+    return None
+def ms(a, b):
+    return None if a is None or b is None else int((a - b).total_seconds() * 1000)
+decision = first(want)
+start = first("RedirectLookupSeam", "launcherApps start", after=decision) if decision else None
+end = first("RedirectLookupSeam", "launcherApps end", after=start) if start else None
+draw = first("RedirectLookupSeam", "overlay first-draw", after=decision) if decision else None
+empty = first("RedirectLookupCase", "empty-seen", after=decision) if decision else None
+filled = first("RedirectLookupCase", "filled-seen", after=decision) if decision else None
+anr = [l for _, l in lines if re.search(r"ANR in " + re.escape(app_id) + r"|Application Not Responding: " + re.escape(app_id), l)
+       or ("Input dispatching timed out" in l and (app_id in l or "BlockOverlayActivity" in l))]
+out = {
+    "DRAW_MS": ms(draw, decision), "SEAM_START_MS": ms(start, decision), "SEAM_END_MS": ms(end, decision),
+    "EMPTY_SEEN_MS": ms(empty, decision), "FILLED_SEEN_MS": ms(filled, decision), "ANR_LINES": len(anr),
+}
+for k, v in out.items():
+    print(f"{k}={'' if v is None else v}")
+fails = []
+if decision is None:
+    fails.append(f"no block decision line '{want}'")
+elif start is None:
+    fails.append("the slow installed-apps listing never ran after the block decision: the case did not reach the lookup (warm cache or a changed path), so it proves nothing")
+elif draw is None:
+    fails.append(f"the block screen was never drawn (seam listing {'finished at +%dms' % out['SEAM_END_MS'] if end else 'still running'})")
+else:
+    if end is not None and draw >= end:
+        fails.append(f"first frame waited for the redirect lookup: drawn +{out['DRAW_MS']}ms after the block decision, "
+                     f"{ms(draw, end)}ms after the slow listing finished (budget {budget}ms)")
+    elif out["DRAW_MS"] > budget:
+        fails.append(f"first frame late: +{out['DRAW_MS']}ms after the block decision (budget {budget}ms), before the listing finished")
+if anr:
+    fails.append(f"ANR for {app_id} in logcat: {anr[0].strip()[:200]}")
+if decision is not None and start is not None and draw is not None and not fails:
+    if empty is None:
+        fails.append("the empty bubble ('Pick a better app to go to instead') was never seen before the lookup finished")
+    elif end is not None and empty > end:
+        fails.append("the empty bubble was only seen after the listing finished, so the late fill-in was not observed")
+    if filled is None:
+        fails.append(f"the bubble never filled in with 'Go to {label} instead'")
+    elif end is None or filled < end:
+        fails.append("the bubble showed the redirect app before the slow listing finished: the lookup did not go through the seam")
+for i, f in enumerate(fails):
+    print(f"FAIL_{i}={f}")
+PYEOF
+
+if [[ "$CASE" == redirect-lookup ]]; then
+  REDIRECT=""
+  for cand in com.google.android.deskclock com.android.deskclock com.google.android.contacts com.android.contacts \
+              com.google.android.calculator com.android.calculator2 com.android.chrome; do
+    [[ "$cand" == "$TARGET" ]] && continue
+    if adb shell pm list packages "$cand" | tr -d '\r' | grep -qx "package:${cand}" &&
+       adb shell cmd package resolve-activity --brief -c android.intent.category.LAUNCHER "$cand" |
+         tr -d '\r' | grep -q '/'; then
+      REDIRECT="$cand"; break
+    fi
+  done
+  [[ -n "$REDIRECT" ]] || fail "no launchable app to use as the redirect app; see installed-packages.txt"
+
+  SEAM_ACTION="dev.astraedus.nudge.debug.SLOW_REDIRECT_LOOKUP"
+  # The receiver component as the installed package registers it (no retyped class name).
+  SEAM_COMPONENT="$(adb shell dumpsys package "$APP_ID" | tr -d '\r' |
+    grep -A3 "${SEAM_ACTION}:" | grep -o "${APP_ID}/[A-Za-z0-9_.]*" | head -1)"
+  [[ -n "$SEAM_COMPONENT" ]] || fail "no receiver for ${SEAM_ACTION} in ${APP_ID} (not a debug build?)"
+
+  adb shell input keyevent KEYCODE_HOME; sleep 2
+  kill "$LOGCAT_PID" 2>/dev/null || true
+  wait "$LOGCAT_PID" 2>/dev/null || true
+  adb logcat -c
+  adb logcat -v time >"$LOGCAT" 2>&1 &
+  LOGCAT_PID=$!
+
+  ARM="$(adb shell am broadcast -a "$SEAM_ACTION" -n "$SEAM_COMPONENT" \
+    --el delay_ms "$SEAM_DELAY_MS" --es redirect_package "$REDIRECT" | tr -d '\r')"
+  printf '%s\n' "$ARM" >"${OUT}/seam-arm.txt"
+  grep -q "armed delayMs=${SEAM_DELAY_MS} source=SlowInstalledAppsSource redirect=${REDIRECT} " <<<"$ARM" ||
+    fail "seam did not arm: ${ARM}"
+  LABEL="$(sed -n 's/.* label=\(.*\)"$/\1/p' <<<"$ARM" | tail -1)"
+  [[ -n "$LABEL" && "$LABEL" != null ]] || fail "seam armed but returned no label for ${REDIRECT}: ${ARM}"
+  log "seam armed: listing +${SEAM_DELAY_MS}ms, redirect app ${REDIRECT} ('${LABEL}')"
+
+  adb shell monkey -p "$TARGET" -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1
+  want="block package=${TARGET} reason=unconditional_hard_block"
+  decided=0
+  for ((i = 0; i < 30; i++)); do grep -qF "$want" "$LOGCAT" && { decided=1; break; }; sleep 1; done
+  (( decided == 1 )) || { grep -F "evaluate package=${TARGET}" "$LOGCAT" | tail -3; fail "no '${want}' in logcat"; }
+  log "BlockEngine decided: ${want}"
+
+  # One harmless key while the screen comes up: a main thread parked in render() leaves it
+  # undelivered, which is how a slow block screen becomes the "isn't responding" ANR on a phone.
+  # Shift does nothing on the block screen.
+  sleep 1
+  adb shell input keyevent KEYCODE_SHIFT_LEFT >/dev/null 2>&1
+  adb shell log -t RedirectLookupCase probe-key-sent >/dev/null 2>&1
+
+  EMPTY_DESC="Pick a better app to go to instead"
+  FILLED_DESC="Go to ${LABEL} instead"
+  empty_seen=0; filled_seen=0
+  deadline=$(( $(date +%s) + SEAM_DELAY_MS / 1000 + 30 ))
+  while (( $(date +%s) < deadline )); do
+    snapshot
+    if (( empty_seen == 0 )) && has_text "$EMPTY_DESC"; then
+      empty_seen=1; adb shell log -t RedirectLookupCase empty-seen >/dev/null 2>&1
+      evidence "first-frame"
+    fi
+    if has_text "$FILLED_DESC"; then
+      filled_seen=1; adb shell log -t RedirectLookupCase filled-seen >/dev/null 2>&1
+      break
+    fi
+    sleep 1
+  done
+  evidence "blocked"
+  sleep 2 # let the capture flush the last markers
+  python3 "${OUT}/judge.py" "$LOGCAT" "$want" "$APP_ID" "$FIRST_FRAME_BUDGET_MS" "$LABEL" >"${OUT}/judge.env"
+  cat "${OUT}/judge.env"
+  grep -v '^FAIL_' "${OUT}/judge.env" >"${OUT}/timings.env"
+  if grep -q '^FAIL_' "${OUT}/judge.env"; then
+    reasons="$(sed -n 's/^FAIL_[0-9]*=//p' "${OUT}/judge.env" | paste -sd ';' -)"
+    cp "${OUT}/timings.env" "${OUT}/timings-fail.env"
+    fail "$reasons"
+  fi
+  TOTAL_S=$(( $(date +%s) - T_START ))
+  {
+    echo "RESULT=pass"
+    echo "CASE=${CASE}"
+    echo "API=${SDK}"
+    echo "TARGET=${TARGET}"
+    echo "REDIRECT=${REDIRECT}"
+    echo "BOOT_S=${BOOT_S}"
+    echo "SMOKE_S=${TOTAL_S}"
+    cat "${OUT}/timings.env"
+  } >"${OUT}/result.env"
+  log "PASS redirect-lookup (API ${SDK}): $(paste -sd ' ' "${OUT}/timings.env")"
+  exit 0
+fi
 
 # ── 6. launch the blocked app; assert decision + foreground ───────────────────
 adb shell input keyevent KEYCODE_HOME; sleep 2

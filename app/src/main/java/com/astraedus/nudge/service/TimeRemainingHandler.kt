@@ -1,6 +1,8 @@
 package com.astraedus.nudge.service
 
+import com.astraedus.nudge.domain.health.GlobalEnabledProvider
 import com.astraedus.nudge.domain.logging.NudgeLog
+import com.astraedus.nudge.domain.usage.DailyBudget
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
@@ -15,13 +17,16 @@ import kotlinx.coroutines.withContext
  * because this is the one place that re-reads the budget off a clock rather than off an accessibility
  * event, and a budget that is only re-read on app entry can be outlived by anyone who does not leave
  * (the v1.18.4 fix; see [maybeUpdate] and `CounterCacheEntry.needsForegroundTimeTick`).
+ *
+ * The budget itself comes from [budgets] (#190): the limit that applies to what is on screen, each
+ * limit counting its own time. A limit narrowed to Reels has no budget on Instagram's Home feed, so
+ * there nothing counts down and nothing is enforced; on Reels it counts the time on Reels.
  */
 class TimeRemainingHandler(
     private val timeRemainingOverlayManager: TimeRemainingOverlayManagerApi,
-    private val usageRepository: UsageProvider,
+    private val budgets: DailyBudgetSource,
     private val preferences: GlobalEnabledProvider,
     private val counterCache: CounterCacheRefresher,
-    private val passthroughManager: PassthroughManager,
     logger: NudgeLog,
     private val serviceScope: CoroutineScope,
     /**
@@ -70,10 +75,9 @@ class TimeRemainingHandler(
      */
     override fun maybeUpdate(packageName: String) {
         val entry = counterCache.getEntry(packageName) ?: return
-        val limitMinutes = entry.dailyLimitMinutes
         // No budget at all: nothing to read, nothing to show, and (the readout being meaningless
         // without a limit) the overlay is cleared exactly as it was before.
-        if (limitMinutes == null) {
+        if (entry.dailyLimitMinutes == null) {
             timeRemainingOverlayManager.updateTimeRemaining(null, null)
             return
         }
@@ -86,26 +90,25 @@ class TimeRemainingHandler(
 
         serviceScope.launch {
             try {
-                val usageMs = usageRepository.getDailyForegroundTimeMs(packageName)
-                val limitMs = limitMinutes.toLong() * 60L * 1000L
-                val remainingMs = (limitMs - usageMs).coerceAtLeast(0L)
+                // The entry says a limit exists for this app somewhere; the budget says whether one
+                // applies to what is on screen now, and how much of it is left.
+                val budget = budgets.budgetFor(packageName)
                 if (drawsReadout) {
                     withContext(Dispatchers.Main) {
-                        timeRemainingOverlayManager.updateTimeRemaining(remainingMs, limitMinutes)
+                        timeRemainingOverlayManager.updateTimeRemaining(budget?.remainingMs, budget?.limitMinutes)
                     }
                 }
+                if (budget == null) return@launch
 
-                if (remainingMs <= 0L) {
-                    // BEFORE the launch, and it is the (c) half of this fix: a completed
-                    // delay/hold/breathing grant must not let someone outlive their budget. The
-                    // grant suppresses the EVENT path (`shouldSkipForegroundEvaluation`), so
-                    // without this the user would be blocked here and then walk straight back in.
-                    // Nothing on the tick path consults the grant, so this clear is the whole
-                    // interaction between the two.
-                    passthroughManager.clear()
+                if (budget.spent) {
+                    // The completed delay/hold/breathing grant is NOT cleared here any more (#192).
+                    // It is dropped by the service's `enforceExhaustedBudget`, right before the
+                    // block it decides to put up: a spent budget does not always block what is on
+                    // screen (a browser's own rule blocks only its websites), and clearing on every
+                    // 30-second tick revoked a finished website delay on a page nothing blocked.
                     withContext(Dispatchers.Main) {
                         timeRemainingOverlayManager.hide()
-                        onTimeLimitExceeded(packageName, limitMinutes)
+                        onTimeLimitExceeded(packageName, budget.limitMinutes)
                     }
                 }
             } catch (e: Exception) {
@@ -120,4 +123,13 @@ class TimeRemainingHandler(
 
     override fun hide() = timeRemainingOverlayManager.hide()
     fun isVisible() = timeRemainingOverlayManager.isVisible()
+}
+
+/**
+ * The daily limit that applies to what is on screen in a package right now, with its time left, or
+ * null when none does (#190). The service answers it from `EvaluateBlockUseCase.budgetOnScreen` with
+ * the feature or website on screen. Runs off the main thread.
+ */
+fun interface DailyBudgetSource {
+    suspend fun budgetFor(packageName: String): DailyBudget?
 }

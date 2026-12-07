@@ -63,14 +63,16 @@ Breakwater is open source, requests zero internet permissions, and keeps all you
 - **Hard blocking** -- Completely block apps you don't want to access at all.
 - **Hold mode** -- The countdown only runs while your finger is on the screen.
 - **Mirror mode** -- Instead of a block screen, the wait shows you your own face through the front camera. Preview only, never recorded or saved; without the camera it falls back to the normal countdown.
-- **Daily time budgets** -- Allow 30 minutes of Instagram per day, then block. You choose the limit.
+- **Daily time budgets** -- Allow 30 minutes of Instagram per day, then block. You choose the limit. A limit counts only the time on what it targets: a Reels limit counts Reels time and blocks only Reels, a website's limit counts time on that website.
 - **App groups** -- Create a "Social Media" group, configure once, apply to all.
-- **Nuke Mode** -- A separate list of apps that simply do not open until you scan a QR code or barcode you keep somewhere inconvenient.
+- **Nuke Mode** -- A separate list of apps that simply do not open until you scan a QR code or barcode you keep somewhere inconvenient. You can lock the code away for a set time, from 15 minutes up to 7 days (a custom length too).
+- **Redirect apps** -- Pick up to four apps you would rather be using (a to-do list, Wikipedia). They sit as bubbles on every block screen, one tap away.
+- **Today's use on the countdown** -- The countdown screens say how long you have used the app today.
 
 ### Block short videos, keep the app
 
 - **YouTube Shorts** -- block the Shorts feed, keep everything else.
-- **Instagram Reels** -- block the Reels player wherever it opens (Reels tab, a reel from a DM or the feed, a profile, Explore), keep DMs and posts. On some newer devices and Instagram builds only the full-screen Reels viewer is detected ([upstream #18](https://github.com/astraedus/nudge/issues/18)).
+- **Instagram Reels** -- block the Reels player wherever it opens (Reels tab, a reel from a DM or the feed, a profile, Explore), keep DMs and posts. The Instagram Home feed is no longer treated as Reels. On some newer devices and Instagram builds only the full-screen Reels viewer is detected ([upstream #18](https://github.com/astraedus/nudge/issues/18)).
 - **Instagram Explore** and **TikTok For You** -- block the algorithm, keep the app.
 - **Hide the Reels tab** -- covers the Reels icon in Instagram's bottom bar while Reels is blocked.
 
@@ -80,7 +82,7 @@ Breakwater is open source, requests zero internet permissions, and keeps all you
 - **Strict Mode** -- Turning protection off or weakening a rule needs a typed challenge.
 - **Interaction counter and auto-kick** -- See how many reels you scrolled, and get sent home after N.
 - **Grayscale mode** -- Make apps less appealing.
-- **A better app** -- Pick one app the block screen offers instead.
+- **Better apps** -- Pick up to four apps the block screen offers instead.
 - **"Walked Away" tracking** -- Every time you choose to leave instead of waiting, Breakwater counts it.
 - **Home-screen widgets** and **export/import** of rules and settings.
 
@@ -154,6 +156,10 @@ No internet permission. No contacts. No location. No storage. The camera is used
 ## Contributing
 
 Issues and PRs are welcome at [ifurs/breakwater](https://github.com/ifurs/breakwater/issues). Ukrainian wording follows [`docs/i18n.md`](docs/i18n.md). Fixes that are not specific to this fork are better sent to [Nudge](https://github.com/astraedus/nudge) itself, so everyone gets them.
+
+## Support
+
+Nudge is free and stays free. If it helps you, you can leave a tip on [Ko-fi](https://ko-fi.com/antiraedus). It is optional and unlocks nothing.
 
 ## License
 

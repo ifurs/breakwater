@@ -16,6 +16,7 @@ import com.astraedus.nudge.domain.engine.FirstUnlockWindow
 import com.astraedus.nudge.domain.ContentFilterAllowlist
 import com.astraedus.nudge.domain.ContentFilterBlocklist
 import com.astraedus.nudge.domain.ContentFilterUserList
+import com.astraedus.nudge.domain.health.GlobalEnabledProvider
 import com.astraedus.nudge.domain.nuke.NukeClockReading
 import com.astraedus.nudge.domain.nuke.NukeKeyKind
 import com.astraedus.nudge.domain.nuke.NukeProfile
@@ -23,9 +24,9 @@ import com.astraedus.nudge.domain.nuke.NukeProfiles
 import com.astraedus.nudge.domain.nuke.NukeTimer
 import com.astraedus.nudge.domain.nuke.NukeState
 import com.astraedus.nudge.domain.nudge.PhoneNudge
-import com.astraedus.nudge.service.GlobalEnabledProvider
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
@@ -127,6 +128,25 @@ class NudgePreferences internal constructor(
     val isOnboardingComplete: Flow<Boolean> = dataStore.data
         .map { prefs -> prefs[Keys.ONBOARDING_COMPLETE] ?: false }
         .distinctUntilChanged()
+
+    /**
+     * Should the monitor foreground service be running: the master toggle AND onboarding finished.
+     *
+     * The ONE answer every `NudgeMonitorService.sync` caller uses (`MainActivity`, the
+     * accessibility service, `BootReceiver`), pinned by `MonitorStartSitesContractTest`. They used
+     * to ask different questions: two passed the master toggle alone, so the accessibility grant
+     * made DURING onboarding started the service, and `MainActivity`, which already gated on
+     * onboarding, stopped it again the next time it came to the front. The user saw a "Nudge is
+     * active" notification flash before they had finished setting Nudge up.
+     *
+     * Gating on onboarding loses no existing user their monitor: `onboarding_complete` has existed
+     * since the first data layer (2026-05-15) and is written by finishing onboarding, so every user
+     * past onboarding has it; a backup restore deliberately does not carry it (`RuleExportData`),
+     * and an import only runs from an install that has already finished onboarding.
+     */
+    val shouldMonitor: Flow<Boolean> =
+        combine(isGlobalEnabled, isOnboardingComplete) { enabled, onboarded -> enabled && onboarded }
+            .distinctUntilChanged()
 
     suspend fun setOnboardingComplete(complete: Boolean) {
         dataStore.edit { prefs ->
@@ -654,18 +674,18 @@ class NudgePreferences internal constructor(
     }
 
     /**
-     * The redirect app: the one app offered on every block screen instead of the blocked one, or
-     * null when none is chosen. Storage rules live in [RedirectAppPref]; WHETHER a saved package may
-     * be shown is `RedirectAppPolicy.resolve`'s decision, never this raw value's. Device-local, not
-     * exported.
+     * The redirect apps (#197): the apps offered on every block screen instead of the blocked one,
+     * in the order picked, empty when none. Storage rules live in [RedirectAppPref]; WHETHER a saved
+     * package may be shown is `RedirectAppPolicy.resolveAll`'s decision, never this raw value's.
+     * Device-local, not exported.
      */
-    val redirectAppPackage: Flow<String?> = dataStore.data
+    val redirectAppPackages: Flow<List<String>> = dataStore.data
         .map { prefs -> RedirectAppPref.read(prefs) }
         .distinctUntilChanged()
 
-    /** Choose [packageName] as the redirect app, or clear it with null. */
-    suspend fun setRedirectAppPackage(packageName: String?) {
-        dataStore.edit { prefs -> RedirectAppPref.write(prefs, packageName) }
+    /** Save [packages] as the redirect apps, in order; an empty list clears them. */
+    suspend fun setRedirectAppPackages(packages: List<String>) {
+        dataStore.edit { prefs -> RedirectAppPref.write(prefs, packages) }
     }
 
     // --- First-unlock schedules (spec 5.1, PR 5b) ------------------------------------------

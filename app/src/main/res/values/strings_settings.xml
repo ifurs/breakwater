@@ -142,4 +142,7 @@
     <string name="settings_camera_title">Show the camera on block screens</string>
     <string name="settings_camera_subtitle">You see yourself instead of a plain screen. Nothing is recorded.</string>
     <string name="settings_camera_off_note">Camera is off, so block screens stay plain.</string>
+    <string name="settings_support_title">Support Nudge\'s developer</string>
+    <string name="settings_support_desc">Nudge, which Breakwater is forked from, is free. You can buy its developer a coffee on Ko-fi. This does not support Breakwater.</string>
+    <string name="settings_no_browser">No browser found to open %1$s</string>
 </resources>

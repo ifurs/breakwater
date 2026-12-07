@@ -80,6 +80,20 @@ failure being watched for is the OS killing us, and a killed process comes back 
 (`getRunningServices()` has been restricted since API 26; a heartbeat timestamp would be this flag
 with extra I/O.)
 
+**A refused `startForeground` stops the service; it does not crash the process** (v1.31.4). Android
+12+ checks the background-start restriction twice: once at `startForegroundService` (which `start()`
+catches) and again when the service calls `startForeground` in `onStartCommand`. The second check
+threw uncaught on an Android 14 Infinix (Play vitals, 1.31.3), killing the process and the
+accessibility service with it. `onStartCommand` now runs `startForeground` through
+`tryStartForeground`; on a refusal it logs one line, leaves `isRunning` false, starts no poll,
+calls `stopSelf(startId)` and returns `START_NOT_STICKY` so the OS does not restart it into the same
+refusal. AOSP `ActiveServices.setServiceForegroundInnerLocked` clears `fgRequired` and the
+foreground-timeout message before it throws, so a caught refusal leaves no pending
+"did not call startForeground in time" deadline. The next `sync()` or watchdog cycle starts it
+again. Known gap: because `start()` itself returned true, the watchdog reads this as
+`MONITOR_SERVICE_DEAD`, not `MONITOR_START_BLOCKED`, so its alert (after the confirming cycle and the
+12-hour cooldown) names battery settings rather than the overlay permission.
+
 ### 2. The watchdog
 
 `ProtectionWatchdogWorker` is a `WorkManager` periodic worker on the 15-minute floor, enqueued
@@ -522,6 +536,24 @@ Take that count, leave the phone idle with the screen off for ten minutes, take 
 delta must be **0** while nothing changes, and exactly **1** across a deliberate state flip (turn
 the accessibility service off, or the master toggle). Before this change the same window produced
 roughly twenty.
+
+## A stop must never overtake a pending start (first-launch crash, v1.33.1)
+
+**The crash.** CI emulator run 46645535390 (API 35, job `smoke (35, 4)`, first launch, 1 of 28 jobs): the watchdog's first check called `start()` at 12:27:00.718 (uidState TOP, allowed), `MainActivity`, still on onboarding, called `sync(false)` and so `stop()`, and at .929 the platform logged `Bringing down service while still waiting for start foreground`; at .996 the process died with `ForegroundServiceDidNotStartInTimeException`. `startForegroundService` is a promise to call `startForeground`; a `stopService` that reaches the platform before `onStartCommand` does breaks it, and the platform crashes the app for it. `stop()` was a bare `stopService` and no caller can know whether a start is in flight.
+
+**The rule (`MonitorStartLatch`).** `start()` records a pending start before `startForegroundService`; `stop()` with a start pending does not call `stopService`, it records the stop; `onStartCommand`, right after its `startForeground` (allowed or refused), settles the latch and, if a stop was recorded, `stopSelf(startId)` + `START_NOT_STICKY` before it claims to be running. A newer `start()` cancels a pending stop. Starts are counted, not flagged, because `stopSelf(startId)` only stops on the newest start id. One lock (`startStopLock`) guards the latch AND the two binder calls, so the order the platform sees is the order recorded: `start` runs on the watchdog's worker thread, `stop` on the main thread. The #195 refusal path is unchanged except that it now also clears the pending start.
+
+**One answer to "should the monitor run".** `NudgePreferences.shouldMonitor` (master toggle AND onboarding complete) is what every `sync` caller passes: `MainActivity`, the accessibility service, `BootReceiver`. Before, the last two passed the toggle alone, so granting accessibility during onboarding started the monitor and `MainActivity` stopped it again (a "Nudge is active" notification flashing mid-setup, and the same race). `onboarding_complete` has existed since the first data layer (2026-05-15), so no user past onboarding loses the monitor. **The watchdog (`ProtectionCheck`) is deliberately NOT gated on onboarding**: skipping its restart without teaching `ProtectionWatchdog` about onboarding would turn a silent restart into a "monitor dead" alert for a user who left onboarding half-way. Its start is safe against any stop because of the latch.
+
+**Tests.** `MonitorStartLatchTest` (L3, every interleaving), `MonitorStartSitesContractTest` (who may call `sync`/`start`, and the latch wiring in `start`/`stop`/`onStartCommand`), and the emulator case `SMOKE_CASE=monitor-start-stop`: the debug-only, DUMP-guarded `MonitorStartStopDebugReceiver` calls the production `start` then `stop` in one main-thread turn with Nudge in front on onboarding, three rounds; it passes only with no crash, no "Bringing down service while still waiting" line, the same pid, and no monitor left running. On code with a bare `stopService` it crashes on round 1.
+
+## Nothing that waits on system_server may run on the main thread before a start (K021, boot-time ANR + crash, v1.34.1)
+
+**What happened.** Play ANR `e54cdce48146` and crash `d8241f2d6ddc` (1.33.1, Infinix HOT 30i, Android 12, one user): "did not then call Service.startForeground()", then `ForegroundServiceDidNotStartInTimeException`. No stop was involved, so this was not the race in the section above. The ANR's main thread was parked in a binder call: `rootInActiveWindow` <- `activeWindowPackageOrNull` <- `reevaluateForegroundForFirstUnlock`, run from the first-unlock collector inside `withContext(Dispatchers.Main)`. After a boot the first-unlock stamp moves just as the monitor is started. A slow system_server held the looper, and `onStartCommand`, queued behind it, missed its deadline.
+
+**The rule.** The four re-evaluators that look at the app in front without a window event of their own (first unlock, Nuke turning on, a schedule boundary, a rebind) read the window through `OffMainForegroundRead`. The read runs on IO; the action runs on Main. `AccessibilityInteractionClient` keeps one client per calling thread, so the read is valid from any thread. A `ForegroundGeneration`, bumped first in `applyForegroundSignal` by every signal that can mean a different window is in front, is captured before the read and compared on Main. A read that a window event overtook is dropped and logged as "window read superseded". Acting on it could only re-evaluate a package that is no longer in front, and the result is what a read made after that event would have produced. Event-path reads (`onAccessibilityEvent` and its callees, the picture-in-picture probe, `checkOverlayArrived`) stay on Main.
+
+**Tests.** `OffMainForegroundReadTest` (L3, real threads: main answers while the read is stalled, and the same probe sees main blocked when the read is put back on main), `ForegroundGenerationTest` (L1), `NonEventWindowReadContractTest` (shape: the four call sites go through the helper, and none is hopped back onto Main). The emulator case is `SMOKE_CASE=window-read-stall`: the debug-only, DUMP-guarded `WindowReadStallDebugReceiver` makes the first-unlock re-evaluation's read sleep 4 s, moves the stamp through the production preference, then calls the production `start`. It passes only if the main looper and `startForeground` both answer within 1.5 s and the re-evaluation still completes. On main's code (run 47518570113, API 31): main +3702 ms, startForeground +3708 ms, stall on thread `main`. With the fix (run 47518823367, API 26/31/35): main 0-1 ms, startForeground 11-14 ms, stall on a `DefaultDispatcher` worker.
 
 ## Known limits (deliberate, not oversights)
 

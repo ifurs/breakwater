@@ -11,6 +11,86 @@ All notable changes to Nudge are documented here. Format follows [Keep a Changel
 - First-run setup has a new step, "What do you want to block?", after the permissions, with the same switches.
 
 ### Changed
+- **Merged upstream Nudge 1.34.1.** Everything from Nudge 1.31.0 to 1.34.1 is in, translated: Reels rules no longer cover the Instagram Home feed, daily limits count only the time on what they target (a Reels limit counts Reels time, a website limit counts that website, including in browsers), up to four redirect apps in one row, a Nuke code lock of a custom length up to 7 days, "You've used X today" on the countdown screens, and the crash and freeze fixes. The editor's Daily limit info now follows the new rules (it no longer says that website time is not counted).
+- The Settings row that opens Nudge's Ko-fi page now says it supports **Nudge's** developer, not Breakwater's.
+- **The fork is now called Breakwater.** New app name and install ID (`dev.ifurs.breakwater`), so it installs next to the Play and F-Droid Nudge instead of replacing it. Your rules, settings and data do not carry over: export them from Nudge and import them here. The Kotlin package, internal file names and Strict Mode behaviour are unchanged.
+- The "Active Apps / Manage" tile on Home is now "Apps with rules" with the number of apps that have a rule (an app with only a Reels or Shorts block counts too). The three big "Manage Apps / Usage Stats / Settings" cards are gone: the bottom bar replaces them.
+- An app's settings screen now starts with the part of the app you can block on its own (Reels, Shorts, the TikTok feed) under a plain headline such as "Block only Reels, keep the rest of Instagram", above "Default Behavior". Nothing else about how it works changed.
+- Manage Apps, Stats and Settings no longer have a back arrow, because they are main screens now.
+
+### Fixed
+- The language you pick for Nudge in Android's "App languages" now applies everywhere, not only on screens: the ongoing notification, other notifications, widgets, the floating counters and covers, the Strict Mode prompts on Home and in an app's settings, and the "Rule: ..." line on the block screen. They used to follow the phone's language. The ongoing notification also switches language right away when you change it.
+- The block screen's rule line now names the part of the app by its proper name ("Rule: Shorts - Hard Block") instead of the stored key ("SHORTS").
+- The "Pick a better app" bubble on the block screen is no longer cut off in Ukrainian ("Кращий застосунок").
+- The Home tile that counts apps with rules no longer says "Blocked apps": an app with only a Reels or Shorts block is counted, though the app itself still opens. It is now "Apps with rules".
+- Strict Mode's Settings guard now recognises the Accessibility page of Nudge on an Android 15 phone in Ukrainian ("швидкий доступ"), checked against the real screens.
+- Lowering the Strict Mode difficulty while Strict Mode is on now asks for the unlock challenge first, like every other change that weakens it. Raising it is still instant.
+- Strict Mode's Settings guard no longer misses a page because Settings wrote a non-breaking space or a curly apostrophe in it.
+- With Strict Mode on, switching a short-video block off on Home can no longer skip the challenge when you switch the same block on and off in quick succession.
+- App config no longer says "Block the whole app" / "Opening Chrome triggers the block below." for a browser. A rule saved on a browser only ever blocked the websites listed under "Block on web too" (blocking the whole browser takes a group rule), so for a browser the switch now reads "Block websites with one mode" and says so. Blocking itself is unchanged.
+- With Strict Mode on, App config now asks for the challenge when you remove or soften an in-app feature block (Reels, Shorts, the TikTok feed), for example Hard Block back to "Same as app". It used to save without one. Making one stricter or adding one stays free.
+
+## [1.34.1] - 2026-12-05
+
+### Fixed
+- **Fixed Nudge freezing for a moment and sometimes crashing right after the phone starts.** When the day's first unlock was recorded, Nudge looked at which app was in front, and that question goes to Android's own system process. On a slow phone straight after a restart Android can take seconds to answer, and Nudge asked on its main thread, so everything else Nudge had to do waited, including starting the "Nudge is active" status service, which Android gives only a few seconds to start. It missed that deadline, Android reported Nudge as not responding and then closed it (one Play report, Infinix HOT 30i, Android 12, 1.33.1). Nudge now asks that question in the background and only acts on the answer on the main thread, in every place that looks at the app in front without a new screen event (first unlock, Nuke turning on, a schedule starting or ending, reconnecting after Android restarts the service), plus the website check in browsers. If you switch apps while the answer is on its way, the new app's own check wins, as before. Reproduced by a new emulator case that makes the answer slow on purpose.
+
+## [1.34.0] - 2026-12-04
+
+### Changed
+- **A Reels rule no longer covers Instagram's Home feed.** It now covers only the Reels tab and the full-screen Reels player (opened from anywhere); Home, even with reels playing in the feed, is left alone. (#190)
+- **Daily limits count only the time on what they target.** A limit on an app with "Block the whole app" off and Reels turned on counts only Reels time, and when it runs out only Reels is blocked; a website's limit counts time on that website and blocks only it; an app's limit now adds the time on its websites. Limits on a whole app work as before. The "time left" line and the countdown screens say what the limit is for, for example "12m left today on Instagram Reels". (#190)
+
+## [1.33.1] - 2026-12-03
+
+### Fixed
+- **Fixed a crash that could happen the first time you set Nudge up.** Nudge's always-on status service (the "Nudge is active" notification) could be asked to start and, a moment later, to stop, before it had finished starting: on the first launch the background check started it while the setup screen, which does not want it yet, stopped it. Android treats stopping a service in that window as a broken promise and closes the app. A stop that arrives while a start is still on its way now waits for the service to finish starting and then stops it cleanly. The accessibility service and the restart-after-reboot path also now ask the same question as the app ("is Nudge on AND set up?"), so the status notification no longer flashes up during setup when you grant accessibility access. Found by the emulator test lane (1 run in 28), now reproduced on every run by a new emulator case.
+
+## [1.33.0] - 2026-12-02
+
+### Added
+- **Countdown screens: how long you have used the app today.** The Delay, Hold, Breathing and Mirror screens now show one line under the app name, such as "You've used Instagram for 1h 12m today", counted since midnight from the same reading your daily limits use. It is not shown under a minute, without Usage Access, on a hard block or a Nuke block, or on a website block (Nudge only knows app time, not time on one site). There is no setting for it. (#202)
+- **Nuke: lock your code for a custom length, up to 7 days.** "Lock code for" now ends with "Custom", where you type hours and minutes (from 1 minute to 7 days), for example 12 or 24 hours for a day offline. It is remembered like the presets and shows as "12 hours", "1 h 30 min" or "2 days". Past a day the card counts down in days ("Code locked · 2 days 3 h left"). Everything else about the lock is unchanged: it counts phone-on time, a reboot never ends it early, nothing unlocks by itself when it runs out, and the emergency code still works at any time. (#198)
+- **Up to four redirect apps instead of one.** The picker now has a checkbox per app: tick up to four, and every block screen shows them as one row of bubbles, in the order you picked them. One tap still takes you to that app instead. Long-press any bubble to change the list. Settings → Personalize → "Redirect apps" shows your choice ("Wikipedia", or "Wikipedia +2") and opens the same picker. A redirect app you already chose is kept as the first one, with nothing to set up again. An app you uninstall or block later is skipped. (#197)
+
+## [1.32.1] - 2026-12-01
+
+### Fixed
+- **Block screen: no longer freezes the app on a slow phone while it looks up your redirect app.** The block screen read the redirect app on the main thread before its first frame, and when that lookup had to list every installed app (a rule's group picks apps by category, and the app list was not cached yet) it could hold the screen past Android's 5-second limit, which froze Nudge and showed "Nudge isn't responding" (two Play reports, moto g32, Android 13, 1.31.0 and 1.31.2). The lookup now runs in the background; the first frame waits for it at most 300 ms, which normally covers it, and on a phone too slow for that the bubble fills in a moment later. A pick or removal you make in the meantime is kept.
+
+## [1.32.0] - 2026-12-01
+
+### Added
+- **Settings → About: "Support the developer".** A row that opens the developer's Ko-fi page (ko-fi.com/antiraedus) in your browser, the same link SoulSync has. It is a voluntary tip and unlocks nothing; every feature stays free. The link is handed to your browser, so Nudge still has no internet permission. The Source Code row now uses the same helper, so a phone with no browser shows a message instead of crashing.
+
+## [1.31.4] - 2026-11-27
+
+### Fixed
+- **No more crash of the background status service on some Android 14 phones.** Nudge keeps a small always-on service (the "Nudge is active" notification) that holds its process up. Android 12 and later can refuse to let that service come to the foreground when the phone decides Nudge is in the background, and it can refuse at the moment the service itself asks, after the start was already accepted. Nudge did not expect that second refusal, so the whole app crashed, blocking included, and the phone could restart the service straight into the same refusal. Now a refused service logs it and stops quietly, blocking carries on, and Nudge starts the service again the next time it is allowed to (opening Nudge, a restart, the on/off switch, or the background check). Reported by Google Play's crash reports on 1.31.3.
+
+## [1.31.3] - 2026-11-24
+
+### Fixed
+- **Browsers: when a daily limit on a browser's own rule runs out, only that rule's websites are blocked, not the whole browser.** A rule set on Chrome (or any browser) from its App config is websites-only: Chrome opens normally and only the listed sites are blocked. But the daily-limit clock, which notices a spent budget while you are still in the app, re-checked the browser as an app with that rule, so within about 30 seconds of the limit running out it hard-blocked all of Chrome on any site, and again every time you reopened it. The clock now asks the same question opening the browser asks: a browser that a group or All apps rule blocks as a whole is still blocked whole when that rule's limit runs out; otherwise only the page on screen is checked, and only the rule's own sites are blocked. Because the clock now often blocks nothing on a browser, it also no longer drops a finished delay on every tick; the delay is dropped only when a block actually goes up. The limit is still spent by all of the browser's time, not only time on the listed sites. Apps are unchanged. (#192, refs #190)
+
+## [1.31.2] - 2026-11-23
+
+### Fixed
+- **Instagram: a Reels rule now fires only on the full-screen Reels player you are watching.** The player check counted any node carrying a reel-player id, and Android also hands back nodes that are not on screen (a page beside the current one, a player left behind another screen) and says nothing about size. So a Reels rule could fire on a screen where no reel was being watched. A match now counts only if it is visible and at least 80% of the window's height; the inline video on the recorded Home feed is 63-65%, the Reels-tab player 93%. Reels opened from the Reels tab, a DM, a link or a profile are still caught. Where Instagram's tab state is readable, a Reels rule still covers the Home feed, as documented; that part of the report is a design question and is unchanged. (Refs #190)
+
+## [1.31.1] - 2026-11-21
+
+### Fixed
+- **Nuke: tap anywhere on an app's row to add it or take it off.** The app list's rows only reacted to the small checkbox; tapping the icon or name did nothing. The whole row is now the one tap target (and TalkBack reads one checkbox per app). Taking an app off while Nuke is on still asks for your code, as before. (#188)
+- **The unlock and emergency-code dialogs keep their buttons above the keyboard.** In the Strict Mode unlock and Nuke's "Emergency: end Nuke" dialog, the keyboard covered "Unlock" / "End it" and "I changed my mind" while you typed, so you had to close the keyboard to finish. The dialog now fits above the keyboard, the code field and its character counter stay in view while you type, and the rest of the dialog scrolls. The challenge itself is unchanged: no paste, dashes optional, same code lengths. (#188)
+
+### Added
+- **Block short videos, right on Home.** A new card at the top of the dashboard has one switch for Reels in Instagram, Shorts in YouTube and the feed in TikTok (and Instagram Explore), for the apps you have installed. Turning one on blocks only that part and leaves the rest of the app alone; turning it off removes the block, and asks for the Strict Mode challenge first when Strict Mode is on. If the accessibility service is off, the card says so and has a button to turn it on. "More options" opens the app's own settings.
+- **Bottom navigation bar.** Home, Apps, Stats and Settings are one tap apart from every main screen. Screens you open from them (an app's settings, groups, Nuke) keep their back arrow and have no bar.
+- **Ukrainian translation** of the whole app (screens, block screens, notifications, widgets), plus per-app language on Android 13+ (Settings -> System -> Languages -> App languages). Strict Mode's Settings guard also recognises the Ukrainian Settings screens.
+- First-run setup has a new step, "What do you want to block?", after the permissions, with the same switches.
+
+### Changed
 - **The fork is now called Breakwater.** New app name and install ID (`dev.ifurs.breakwater`), so it installs next to the Play and F-Droid Nudge instead of replacing it. Your rules, settings and data do not carry over: export them from Nudge and import them here. The Kotlin package, internal file names and Strict Mode behaviour are unchanged.
 - The "Active Apps / Manage" tile on Home is now "Apps with rules" with the number of apps that have a rule (an app with only a Reels or Shorts block counts too). The three big "Manage Apps / Usage Stats / Settings" cards are gone: the bottom bar replaces them.
 - An app's settings screen now starts with the part of the app you can block on its own (Reels, Shorts, the TikTok feed) under a plain headline such as "Block only Reels, keep the rest of Instagram", above "Default Behavior". Nothing else about how it works changed.
